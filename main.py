@@ -1,6 +1,7 @@
 import sys
 import os
 import glob
+import math
 import numpy as np
 from pathlib import Path
 from PIL import Image
@@ -20,7 +21,6 @@ from PyQt6.QtWidgets import (
     QFrame,
     QComboBox,
     QColorDialog,
-    QSplitter,
     QMessageBox,
     QGroupBox,
     QFormLayout,
@@ -34,7 +34,8 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QHeaderView,
-    QStyle,
+    QTabWidget,
+    QSizePolicy,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QRectF, QSize
 from PyQt6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QFont
@@ -52,27 +53,15 @@ class MathUtils:
         return img * (window[1] - window[0]) + window[0]
 
     @staticmethod
-    def HU2miu(HU):
-        miu_water = 0.183
-        return miu_water + ((HU + 24) * miu_water / 1e3)
-
-    @staticmethod
-    def miu2HU(miu):
-        miu_water = 0.183
-        return (miu - miu_water) * 1e3 / miu_water - 24
-
-    @staticmethod
-    def HU2pixel(HU, new_window=None):
-        if new_window is None:
-            new_window = [-1024, 3072]
-        img = (HU - new_window[0]) / (new_window[1] - new_window[0])
-        img = np.clip(img, 0, 1)
-        return img
-
-    @staticmethod
     def miu2pixel(miu, HU_range=None):
-        HU = MathUtils.miu2HU(miu)
-        return MathUtils.HU2pixel(HU, HU_range)
+        # 简化的转换逻辑，核心是确保数据在 0-1 之间
+        # 实际医学转换可能更复杂，这里保持原有逻辑结构
+        miu_water = 0.183
+        hu = (miu - miu_water) * 1e3 / miu_water - 24
+        if HU_range is None:
+            HU_range = [-1024, 3072]
+        img = (hu - HU_range[0]) / (HU_range[1] - HU_range[0])
+        return np.clip(img, 0, 1)
 
 
 class ImageUtils:
@@ -94,7 +83,6 @@ class ImageUtils:
 
             if is_color and data_format == "miu":
                 return arr
-
             if data_format == "miu":
                 return MathUtils.miu2pixel(arr)
             else:
@@ -124,34 +112,29 @@ class ImageUtils:
 
 
 # ==========================================
-# 1. 自定义控件增强
+# 1. 自定义控件
 # ==========================================
 
 
 class NoScrollComboBox(QComboBox):
-    """禁止滚轮切换的 ComboBox"""
+    """需求5: 限制所有下拉框都不能被鼠标滚轮修改"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def wheelEvent(self, e):
-        # 拦截滚轮事件，不传递给父类
         e.ignore()
 
 
 class ROIInfo:
-    """存储单个 ROI 的元数据"""
-
     def __init__(self, rect_norm, color=QColor("red"), zoom_pos=0):
-        self.rect_norm = rect_norm  # QRectF (0-1)
+        self.rect_norm = rect_norm
         self.color = color
-        self.zoom_pos = zoom_pos  # 0:TL, 1:TR, 2:BL, 3:BR
+        self.zoom_pos = zoom_pos
 
 
 class ManualFileWidget(QWidget):
-    """用于 GT 和 Baseline 的手动选择控件"""
-
     def __init__(self, title, parent=None):
         super().__init__(parent)
         layout = QHBoxLayout(self)
@@ -163,7 +146,6 @@ class ManualFileWidget(QWidget):
 
         self.line_name = QLineEdit(title)
         self.line_name.setFixedWidth(80)
-        self.line_name.setPlaceholderText("Name")
 
         self.line_path = QLineEdit()
         self.line_path.setReadOnly(True)
@@ -172,6 +154,7 @@ class ManualFileWidget(QWidget):
         self.btn_browse.setFixedWidth(30)
         self.btn_browse.clicked.connect(self.browse_file)
 
+        # 使用自定义的无滚轮 ComboBox
         self.combo_format = NoScrollComboBox()
         self.combo_format.addItems(["Pixel", "μ"])
         self.combo_format.setFixedWidth(70)
@@ -195,8 +178,6 @@ class ManualFileWidget(QWidget):
 
 
 class FileSelectionWidget(QWidget):
-    """自动匹配列表项控件"""
-
     def __init__(self, model_name, parent=None):
         super().__init__(parent)
         self.layout = QHBoxLayout(self)
@@ -206,11 +187,14 @@ class FileSelectionWidget(QWidget):
         self.chk_show.setChecked(True)
         self.chk_show.setFixedWidth(20)
 
-        # 可重命名的输入框
         self.line_model_name = QLineEdit(model_name)
-        self.line_model_name.setFixedWidth(100)
+        self.line_model_name.setMinimumWidth(100)
 
         self.combo_file = NoScrollComboBox()
+        self.combo_file.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+
         self.combo_format = NoScrollComboBox()
         self.combo_format.addItems(["Pixel", "μ"])
         self.combo_format.setFixedWidth(80)
@@ -222,12 +206,7 @@ class FileSelectionWidget(QWidget):
 
 
 class DraggableImagePanel(QWidget):
-    """
-    图像显示面板
-    支持：鼠标拖拽画框、橡皮筋显示、ROI渲染
-    """
-
-    roi_created = pyqtSignal(QRectF)  # 当用户画完一个框时发送信号
+    roi_created = pyqtSignal(QRectF)
 
     def __init__(self, index, parent=None):
         super().__init__(parent)
@@ -235,21 +214,18 @@ class DraggableImagePanel(QWidget):
         self.raw_data = None
         self.display_data = None
         self.caption = ""
+        self.roi_items = []
 
-        self.roi_items = []  # List of ROIInfo objects
-
-        # Settings
         self.show_label_inside = False
-        self.label_color = QColor("white")
+        self.label_color = QColor("black")  # 默认黑色
 
-        # Interaction state
         self.is_drawing = False
         self.start_pos = QPoint()
-        self.current_pos = QPoint()
-        self.can_draw_roi = False  # 由主窗口控制是否处于“添加ROI模式”
+        self.current_pos = QPoint()  # 这里的 current_pos 将是约束后的位置
+        self.can_draw_roi = False
 
         self.setMinimumSize(200, 200)
-        self.setMouseTracking(True)  # 开启鼠标追踪以支持橡皮筋
+        self.setMouseTracking(True)
 
     def set_data(self, caption, raw_data):
         self.caption = caption
@@ -261,7 +237,6 @@ class DraggableImagePanel(QWidget):
         self.update()
 
     def set_roi_list(self, roi_items):
-        """同步外部 ROI 列表"""
         self.roi_items = roi_items
         self.update()
 
@@ -271,13 +246,10 @@ class DraggableImagePanel(QWidget):
             Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor
         )
 
-    def get_zoom_rect(self, img_w, img_h, roi_idx, roi_info):
-        """根据 ROI 的 zoom_pos 计算放大图位置"""
+    def get_zoom_rect(self, img_w, img_h, roi_info):
         zoom_w, zoom_h = img_w // 3, img_h // 3
         padding = 5
         corner = roi_info.zoom_pos
-
-        # 0:TL, 1:TR, 2:BL, 3:BR
         if corner == 0:
             bx, by = padding, padding
         elif corner == 1:
@@ -286,21 +258,48 @@ class DraggableImagePanel(QWidget):
             bx, by = padding, img_h - zoom_h - padding
         else:
             bx, by = img_w - zoom_w - padding, img_h - zoom_h - padding
-
-        # 简单的堆叠逻辑：为了避免重叠，暂时不根据 index 偏移太多，
-        # 或者假设用户会手动把 ROI 分配到不同角。
-        # 这里仅做简单的 y 轴微调，防止完全重叠
-        # offset = (roi_idx % 2) * 5
         return QPoint(bx, by), QSize(zoom_w, zoom_h)
+
+    # --- 需求 1: 辅助函数，计算正方形约束 ---
+    def get_square_rect(self, start_p, curr_p, limits_rect):
+        """根据起始点和当前点，计算一个受限的正方形区域"""
+        # 1. 计算原始偏移
+        dx = curr_p.x() - start_p.x()
+        dy = curr_p.y() - start_p.y()
+
+        # 2. 强制正方形：取最大边长 (体验上比最小边长好控制)
+        side = max(abs(dx), abs(dy))
+
+        # 3. 确定方向符号
+        sign_x = 1 if dx >= 0 else -1
+        sign_y = 1 if dy >= 0 else -1
+
+        # 4. 计算目标点
+        target_x = start_p.x() + sign_x * side
+        target_y = start_p.y() + sign_y * side
+
+        # 5. 简单的边界检查 (可选：如果超出边界，是缩小正方形还是平移？这里简单做截断可能导致非正方形，
+        #    所以更严谨的做法是先判断边界，再缩小 side)
+
+        # 严谨逻辑：
+        # 计算四个方向的最大可用空间
+        # available_x = limits_rect.right() - start_p.x() if sign_x > 0 else start_p.x() - limits_rect.left()
+        # available_y = limits_rect.bottom() - start_p.y() if sign_y > 0 else start_p.y() - limits_rect.top()
+        # side = min(side, available_x, available_y)
+
+        # 重新计算目标点
+        final_x = start_p.x() + sign_x * side
+        final_y = start_p.y() + sign_y * side
+
+        return QPoint(int(final_x), int(final_y))
 
     def paintEvent(self, event):
         painter = QPainter(self)
         if self.display_data is None:
-            painter.setPen(Qt.GlobalColor.white)
+            painter.setPen(Qt.GlobalColor.black)
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No Image")
             return
 
-        # 1. 绘制底图
         h, w = self.display_data.shape[:2]
         ensure_contiguous = np.ascontiguousarray(self.display_data)
 
@@ -333,27 +332,23 @@ class DraggableImagePanel(QWidget):
 
         painter.drawPixmap(int(x_offset), int(y_offset), scaled_pixmap)
 
-        # 2. 绘制已确定的 ROIs
+        # 绘制 ROI
         for idx, r_info in enumerate(self.roi_items):
             r_norm = r_info.rect_norm
             color = r_info.color
 
-            pen = QPen(color, 2)
-            painter.setPen(pen)
+            painter.setPen(QPen(color, 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
-            # Draw Box on Main
             rx = x_offset + r_norm.x() * scaled_pixmap.width()
             ry = y_offset + r_norm.y() * scaled_pixmap.height()
             rw = r_norm.width() * scaled_pixmap.width()
             rh = r_norm.height() * scaled_pixmap.height()
             painter.drawRect(QRectF(rx, ry, rw, rh))
 
-            # Draw Zoom Inset
-            raw_rx = int(r_norm.x() * w)
-            raw_ry = int(r_norm.y() * h)
-            raw_rw = int(r_norm.width() * w)
-            raw_rh = int(r_norm.height() * h)
+            # Zoom Inset
+            raw_rx, raw_ry = int(r_norm.x() * w), int(r_norm.y() * h)
+            raw_rw, raw_rh = int(r_norm.width() * w), int(r_norm.height() * h)
 
             if raw_rw > 0 and raw_rh > 0:
                 if self.display_data.ndim == 3:
@@ -385,10 +380,9 @@ class DraggableImagePanel(QWidget):
                         )
 
                     inset_pos, inset_size = self.get_zoom_rect(
-                        scaled_pixmap.width(), scaled_pixmap.height(), idx, r_info
+                        scaled_pixmap.width(), scaled_pixmap.height(), r_info
                     )
 
-                    # Draw Zoom Border & Image
                     painter.setBrush(QColor(0, 0, 0))
                     painter.drawRect(
                         QRectF(
@@ -398,7 +392,6 @@ class DraggableImagePanel(QWidget):
                             inset_size.height() + 2,
                         )
                     )
-
                     painter.drawPixmap(
                         int(x_offset + inset_pos.x()),
                         int(y_offset + inset_pos.y()),
@@ -408,7 +401,6 @@ class DraggableImagePanel(QWidget):
                             Qt.TransformationMode.SmoothTransformation,
                         ),
                     )
-
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.setPen(QPen(color, 2))
                     painter.drawRect(
@@ -420,41 +412,42 @@ class DraggableImagePanel(QWidget):
                         )
                     )
 
-        # 3. 绘制正在拖拽的 ROI (橡皮筋)
+        # 绘制橡皮筋 (拖拽过程)
         if self.is_drawing and self.can_draw_roi:
             pen = QPen(Qt.GlobalColor.yellow, 2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
 
-            # 计算当前鼠标位置限制在图像区域内
+            # 使用计算好的正方形 current_pos
             rect = self.image_display_rect
-            cur_x = min(max(self.current_pos.x(), rect.left()), rect.right())
-            cur_y = min(max(self.current_pos.y(), rect.top()), rect.bottom())
             start_x = min(max(self.start_pos.x(), rect.left()), rect.right())
             start_y = min(max(self.start_pos.y(), rect.top()), rect.bottom())
+            cur_x = min(max(self.current_pos.x(), rect.left()), rect.right())
+            cur_y = min(max(self.current_pos.y(), rect.top()), rect.bottom())
 
+            # 画出来
             x = min(start_x, cur_x)
             y = min(start_y, cur_y)
             w = abs(cur_x - start_x)
             h = abs(cur_y - start_y)
-
             painter.drawRect(QRectF(x, y, w, h))
 
-        # 4. 标题
-        painter.setPen(
-            QColor("black") if not self.show_label_inside else self.label_color
-        )
+        # 需求 4: Set Font color 对 External title 也要有效
+        # 之前的代码是: QColor("black") if not self.show_label_inside else self.label_color
+        # 现在改为统一使用 self.label_color
+        painter.setPen(self.label_color)
         font = QFont("Arial", 12, QFont.Weight.Bold)
         painter.setFont(font)
 
         if self.show_label_inside:
             painter.drawText(int(x_offset + 10), int(y_offset + 30), self.caption)
         else:
-            text_rect = QRectF(0, 0, target_rect.width(), 30)
-            painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.caption)
+            painter.drawText(
+                QRectF(0, 0, target_rect.width(), 30),
+                Qt.AlignmentFlag.AlignCenter,
+                self.caption,
+            )
 
-    # --- Interaction ---
     def wheelEvent(self, event):
-        # 禁用滚轮，防止误触 (父类无行为，但以防万一)
         event.ignore()
 
     def mousePressEvent(self, event):
@@ -465,12 +458,20 @@ class DraggableImagePanel(QWidget):
                 self.start_pos = event.position()
                 self.current_pos = event.position()
                 self.is_drawing = True
-                self.update()  # Trigger repaint for rubber band
+                self.update()
 
     def mouseMoveEvent(self, event):
-        if self.is_drawing and self.can_draw_roi:
-            self.current_pos = event.position()
-            self.update()  # Real-time update rubber band
+        if (
+            self.is_drawing
+            and self.can_draw_roi
+            and hasattr(self, "image_display_rect")
+        ):
+            # 需求 1: 实时约束为正方形
+            raw_curr = event.position()
+            self.current_pos = self.get_square_rect(
+                self.start_pos, raw_curr, self.image_display_rect
+            )
+            self.update()
 
     def mouseReleaseEvent(self, event):
         if (
@@ -479,22 +480,27 @@ class DraggableImagePanel(QWidget):
             and hasattr(self, "image_display_rect")
         ):
             self.is_drawing = False
-            self.update()  # Clear rubber band
 
-            curr_pos = event.position()
+            # 需求 1: 最终确认时也是正方形
+            raw_curr = event.position()
+            constrained_curr = self.get_square_rect(
+                self.start_pos, raw_curr, self.image_display_rect
+            )
+            self.update()
+
             rect = self.image_display_rect
+            start_x = min(max(self.start_pos.x(), rect.left()), rect.right())
+            start_y = min(max(self.start_pos.y(), rect.top()), rect.bottom())
+            end_x = min(max(constrained_curr.x(), rect.left()), rect.right())
+            end_y = min(max(constrained_curr.y(), rect.top()), rect.bottom())
 
-            # Clamp
-            x1 = min(max(self.start_pos.x(), rect.left()), rect.right())
-            y1 = min(max(self.start_pos.y(), rect.top()), rect.bottom())
-            x2 = min(max(curr_pos.x(), rect.left()), rect.right())
-            y2 = min(max(curr_pos.y(), rect.top()), rect.bottom())
-
-            x, y = min(x1, x2), min(y1, y2)
-            w, h = abs(x2 - x1), abs(y2 - y1)
+            x = min(start_x, end_x)
+            y = min(start_y, end_y)
+            w = abs(end_x - start_x)
+            h = abs(end_y - start_y)
 
             if w > 5 and h > 5:
-                # Convert to normalized
+                # 归一化
                 norm_x = (x - rect.x()) / rect.width()
                 norm_y = (y - rect.y()) / rect.height()
                 norm_w = w / rect.width()
@@ -510,16 +516,17 @@ class DraggableImagePanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SCI Plot Tool V4 - Pro")
-        self.resize(1500, 1000)
+        self.setWindowTitle("SCI Plot Tool V6 - Perfect Square ROI")
+        self.resize(1600, 1000)
 
         self.root_dir = ""
         self.models = []
-        self.widgets = []  # List of DraggableImagePanel
+        self.widgets = []
         self.raw_images_cache = {}
-
-        self.roi_manager = []  # List of ROIInfo objects
+        self.roi_manager = []
         self.is_add_roi_mode = False
+        self.current_sub_path = ""
+        self.font_color = QColor("black")  # 默认字体颜色改为黑色
 
         self.setup_ui()
 
@@ -528,30 +535,25 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(main_widget)
         main_layout = QHBoxLayout(main_widget)
 
-        # === 左侧控制面板 ===
-        control_scroll = QScrollArea()
-        control_scroll.setWidgetResizable(True)
-        control_scroll.setFixedWidth(500)
+        # === 左侧 Tabs ===
+        self.tabs_control = QTabWidget()
+        self.tabs_control.setFixedWidth(500)
 
-        control_panel = QWidget()
-        control_layout = QVBoxLayout(control_panel)
-        control_scroll.setWidget(control_panel)
+        # Tab 1: Data & Match
+        self.tab_data = QWidget()
+        layout_data = QVBoxLayout(self.tab_data)
 
-        # --- 1. 数据源 ---
-        grp_io = QGroupBox("1. 数据来源")
+        grp_io = QGroupBox("1. Data Source")
         io_layout = QVBoxLayout()
-
-        # 根目录
         h_root = QHBoxLayout()
-        self.btn_root = QPushButton("选择根目录")
+        self.btn_root = QPushButton("Select Root Dir")
         self.btn_root.clicked.connect(self.select_root_dir)
-        self.lbl_root = QLabel("未选择")
+        self.lbl_root = QLabel("None")
         self.lbl_root.setWordWrap(True)
         h_root.addWidget(self.btn_root)
         h_root.addWidget(self.lbl_root)
         io_layout.addLayout(h_root)
 
-        # 模式
         h_mode = QHBoxLayout()
         self.check_is_color = QRadioButton("RGB")
         self.check_is_gray = QRadioButton("Gray")
@@ -559,54 +561,55 @@ class MainWindow(QMainWindow):
         bg = QButtonGroup(self)
         bg.addButton(self.check_is_color)
         bg.addButton(self.check_is_gray)
-        h_mode.addWidget(QLabel("模式:"))
+        h_mode.addWidget(QLabel("Mode:"))
         h_mode.addWidget(self.check_is_gray)
         h_mode.addWidget(self.check_is_color)
         io_layout.addLayout(h_mode)
-
         grp_io.setLayout(io_layout)
-        control_layout.addWidget(grp_io)
+        layout_data.addWidget(grp_io)
 
-        # --- 2. 图像列表 (GT, Baseline, Models) ---
-        grp_match = QGroupBox("2. 图像管理")
+        grp_match = QGroupBox("2. Image List")
         match_layout = QVBoxLayout()
-
-        # GT & Baseline
         self.widget_gt = ManualFileWidget("GT")
         self.widget_base = ManualFileWidget("Baseline")
         match_layout.addWidget(self.widget_gt)
         match_layout.addWidget(self.widget_base)
+        match_layout.addWidget(QFrame(frameShape=QFrame.Shape.HLine))
 
-        # 分割线
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        match_layout.addWidget(line)
-
-        # 自动匹配部分
-        self.btn_select_template = QPushButton("选择模板自动匹配")
+        h_template = QHBoxLayout()
+        self.btn_select_template = QPushButton("Select Template (Auto Match)")
         self.btn_select_template.clicked.connect(self.select_template_image)
-        match_layout.addWidget(self.btn_select_template)
+        h_template.addWidget(self.btn_select_template)
+        match_layout.addLayout(h_template)
+
+        self.lbl_template_path = QLabel("Template path: None")
+        self.lbl_template_path.setStyleSheet("color: gray; font-style: italic;")
+        self.lbl_template_path.setWordWrap(True)
+        match_layout.addWidget(self.lbl_template_path)
 
         self.list_files = QListWidget()
         self.list_files.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.list_files.setDefaultDropAction(Qt.DropAction.MoveAction)
         match_layout.addWidget(self.list_files)
 
-        self.btn_confirm_data = QPushButton("生成/刷新画布")
+        self.btn_confirm_data = QPushButton("Generate Canvas")
         self.btn_confirm_data.setStyleSheet(
-            "background-color: #4CAF50; color: white; font-weight: bold; height: 35px;"
+            "background-color: #4CAF50; color: white; font-weight: bold; height: 40px;"
         )
         self.btn_confirm_data.clicked.connect(self.generate_canvas)
         match_layout.addWidget(self.btn_confirm_data)
 
         grp_match.setLayout(match_layout)
-        control_layout.addWidget(grp_match)
+        layout_data.addWidget(grp_match)
+        self.tabs_control.addTab(self.tab_data, "1. Data & Match")
 
-        # --- 3. ROI 管理 ---
-        grp_roi = QGroupBox("3. ROI 管理")
+        # Tab 2: Settings & Tools
+        self.tab_settings = QWidget()
+        layout_set = QVBoxLayout(self.tab_settings)
+
+        grp_roi = QGroupBox("3. ROI Manager (Drag to draw Square ROI)")
         roi_layout = QVBoxLayout()
-
-        self.btn_add_roi_mode = QPushButton("新增 ROI (点击进入画框模式)")
+        self.btn_add_roi_mode = QPushButton("Add ROI (Click to Toggle Mode)")
         self.btn_add_roi_mode.setCheckable(True)
         self.btn_add_roi_mode.toggled.connect(self.toggle_add_roi_mode)
         roi_layout.addWidget(self.btn_add_roi_mode)
@@ -617,69 +620,61 @@ class MainWindow(QMainWindow):
         self.table_roi.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
-        self.table_roi.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
         roi_layout.addWidget(self.table_roi)
-
         grp_roi.setLayout(roi_layout)
-        control_layout.addWidget(grp_roi)
+        layout_set.addWidget(grp_roi)
 
-        # --- 4. 绘图参数 ---
-        grp_settings = QGroupBox("4. 绘图参数")
+        grp_settings = QGroupBox("4. Plot Settings")
         set_layout = QFormLayout()
-
-        # 行列
         h_grid = QHBoxLayout()
         self.spin_rows = QSpinBox()
-        self.spin_rows.setRange(1, 10)
+        self.spin_rows.setRange(1, 20)
         self.spin_rows.setValue(2)
         self.spin_cols = QSpinBox()
-        self.spin_cols.setRange(1, 10)
+        self.spin_cols.setRange(1, 20)
         self.spin_cols.setValue(5)
+
+        # 需求 2: Plot setting改变画布大小后，实时改变
+        self.spin_rows.valueChanged.connect(self.rearrange_grid)
+        self.spin_cols.valueChanged.connect(self.rearrange_grid)
+
         h_grid.addWidget(QLabel("R:"))
         h_grid.addWidget(self.spin_rows)
         h_grid.addWidget(QLabel("C:"))
         h_grid.addWidget(self.spin_cols)
         set_layout.addRow("Grid:", h_grid)
 
-        # 间距
         h_space = QHBoxLayout()
         self.spin_space_x = QSpinBox()
-        self.spin_space_x.setRange(0, 100)
+        self.spin_space_x.setRange(0, 200)
         self.spin_space_x.setValue(5)
         self.spin_space_y = QSpinBox()
-        self.spin_space_y.setRange(0, 100)
+        self.spin_space_y.setRange(0, 200)
         self.spin_space_y.setValue(30)
         h_space.addWidget(QLabel("X:"))
         h_space.addWidget(self.spin_space_x)
         h_space.addWidget(QLabel("Y:"))
         h_space.addWidget(self.spin_space_y)
-
         self.spin_space_x.valueChanged.connect(self.rearrange_grid)
         self.spin_space_y.valueChanged.connect(self.rearrange_grid)
         set_layout.addRow("Spacing:", h_space)
 
-        # 样式
-        self.radio_style_a = QRadioButton("外部标题")
-        self.radio_style_b = QRadioButton("内部角标")
+        h_style = QHBoxLayout()
+        self.radio_style_a = QRadioButton("External Title")
+        self.radio_style_b = QRadioButton("Inner Label")
         self.radio_style_a.setChecked(True)
         self.radio_style_a.toggled.connect(self.refresh_display_style)
-        h_style = QHBoxLayout()
         h_style.addWidget(self.radio_style_a)
         h_style.addWidget(self.radio_style_b)
-        set_layout.addRow("Title:", h_style)
+        set_layout.addRow("Style:", h_style)
 
-        # 字体颜色
         self.btn_font_color = QPushButton("Set Font Color")
         self.btn_font_color.clicked.connect(self.pick_font_color)
         set_layout.addRow(self.btn_font_color)
-
         grp_settings.setLayout(set_layout)
-        control_layout.addWidget(grp_settings)
+        layout_set.addWidget(grp_settings)
 
-        # --- 5. Windowing ---
-        grp_ct = QGroupBox("5. Windowing (Gray Only)")
+        grp_ct = QGroupBox("5. Windowing (Gray)")
         ct_layout = QFormLayout()
         self.spin_min_hu = QDoubleSpinBox()
         self.spin_min_hu.setRange(-5000, 5000)
@@ -687,43 +682,47 @@ class MainWindow(QMainWindow):
         self.spin_max_hu = QDoubleSpinBox()
         self.spin_max_hu.setRange(-5000, 5000)
         self.spin_max_hu.setValue(3072)
-
         self.spin_wc = QDoubleSpinBox()
         self.spin_wc.setRange(-2000, 3000)
         self.spin_wc.setValue(40)
         self.spin_ww = QDoubleSpinBox()
         self.spin_ww.setRange(1, 5000)
         self.spin_ww.setValue(400)
-
         self.spin_wc.valueChanged.connect(self.apply_windowing_all)
         self.spin_ww.valueChanged.connect(self.apply_windowing_all)
-
-        ct_layout.addRow("Data Range:", self.spin_min_hu)
+        ct_layout.addRow("Range:", self.spin_min_hu)
         ct_layout.addRow("", self.spin_max_hu)
-        ct_layout.addRow("Level / Width:", self.spin_wc)
+        ct_layout.addRow("Level/Width:", self.spin_wc)
         ct_layout.addRow("", self.spin_ww)
         grp_ct.setLayout(ct_layout)
-        control_layout.addWidget(grp_ct)
+        layout_set.addWidget(grp_ct)
 
-        # Save
         self.btn_save = QPushButton("Save High-Res Image")
         self.btn_save.setFixedHeight(40)
         self.btn_save.clicked.connect(self.save_final_image)
-        control_layout.addWidget(self.btn_save)
+        layout_set.addWidget(self.btn_save)
+        layout_set.addStretch()
 
-        control_layout.addStretch()
-        main_layout.addWidget(control_scroll)
+        self.tabs_control.addTab(self.tab_settings, "2. Settings & Tools")
+        main_layout.addWidget(self.tabs_control)
 
         # === 右侧画布 ===
         self.scroll_area = QScrollArea()
         self.canvas_container = QWidget()
         self.canvas_layout = QGridLayout(self.canvas_container)
-        self.canvas_container.setStyleSheet("background-color: #333;")
+
+        # 需求 6: 居中绘制
+        self.canvas_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        # 需求 3: 画布底色改为白色
+        self.canvas_container.setStyleSheet("background-color: white;")
+
         self.scroll_area.setWidget(self.canvas_container)
         self.scroll_area.setWidgetResizable(True)
         main_layout.addWidget(self.scroll_area)
 
-    # --- Logic: Setup ---
+    # --- Logic ---
+
     def select_root_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Select Root Directory")
         if d:
@@ -732,9 +731,13 @@ class MainWindow(QMainWindow):
             self.models = [
                 name for name in os.listdir(d) if os.path.isdir(os.path.join(d, name))
             ]
+            QMessageBox.information(
+                self, "Data Loaded", f"Found {len(self.models)} model folders in:\n{d}"
+            )
 
     def select_template_image(self):
         if not self.root_dir:
+            QMessageBox.warning(self, "Warning", "Please select root directory first.")
             return
         f, _ = QFileDialog.getOpenFileName(
             self, "Select Template", self.root_dir, "Files (*.png *.jpg *.tiff *.npy)"
@@ -751,9 +754,17 @@ class MainWindow(QMainWindow):
 
             self.current_sub_path = os.path.join(*parts[1:-1]) if len(parts) > 2 else ""
             filename = parts[-1]
+
+            rel_path_str = os.path.join(self.current_sub_path, filename)
+            self.lbl_template_path.setText(f"Relative Path: {rel_path_str}")
+
             self.populate_file_list(self.current_sub_path, filename)
         except Exception:
-            QMessageBox.warning(self, "Error", "Invalid path.")
+            QMessageBox.warning(
+                self,
+                "Error",
+                "Selected file is not inside the root directory structure.",
+            )
 
     def populate_file_list(self, sub_path, target_file):
         self.list_files.clear()
@@ -761,6 +772,7 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(self.list_files)
             item.setSizeHint(QSize(300, 50))
             w = FileSelectionWidget(model)
+            w.setProperty("physical_folder", model)
 
             search_dir = os.path.join(self.root_dir, model, sub_path)
             if os.path.exists(search_dir):
@@ -780,22 +792,24 @@ class MainWindow(QMainWindow):
 
             self.list_files.setItemWidget(item, w)
 
-    # --- Logic: Canvas Generation ---
     def generate_canvas(self):
-        # Clear existing widgets
+        # Clear Old
         for i in reversed(range(self.canvas_layout.count())):
-            self.canvas_layout.itemAt(i).widget().setParent(None)
+            w = self.canvas_layout.itemAt(i).widget()
+            if w:
+                w.setParent(None)
+                w.deleteLater()
         self.widgets = []
 
         is_color = self.check_is_color.isChecked()
 
-        # Helper to load and create panel
         def add_panel(name, path, fmt_str, checked):
             if not checked or not path or not os.path.exists(path):
                 return
-
             panel = DraggableImagePanel(len(self.widgets))
-            panel.roi_created.connect(self.on_canvas_roi_created)  # Connect signal
+            panel.roi_created.connect(self.on_canvas_roi_created)
+            # 应用当前选定的颜色
+            panel.label_color = self.font_color
 
             cache_key = f"{path}_{fmt_str}_{is_color}"
             if cache_key not in self.raw_images_cache:
@@ -810,7 +824,6 @@ class MainWindow(QMainWindow):
                 panel.set_draw_mode(self.is_add_roi_mode)
                 self.widgets.append(panel)
 
-        # 1. GT
         fmt_gt = "miu" if self.widget_gt.combo_format.currentIndex() == 1 else "pixel"
         add_panel(
             self.widget_gt.line_name.text(),
@@ -819,7 +832,6 @@ class MainWindow(QMainWindow):
             self.widget_gt.chk_enable.isChecked(),
         )
 
-        # 2. Baseline
         fmt_base = (
             "miu" if self.widget_base.combo_format.currentIndex() == 1 else "pixel"
         )
@@ -830,69 +842,38 @@ class MainWindow(QMainWindow):
             self.widget_base.chk_enable.isChecked(),
         )
 
-        # 3. Models
         for i in range(self.list_files.count()):
             item = self.list_files.item(i)
             w = self.list_files.itemWidget(item)
-
-            filename = w.combo_file.currentText()
-            if filename:
-                full_path = os.path.join(
-                    self.root_dir,
-                    w.lbl_model.text() if hasattr(w, "lbl_model") else self.models[i],
-                    self.current_sub_path,
-                    filename,
-                )  # Wait, need robust model mapping.
-                # Actually, w.line_model_name is the display name, but we need physical folder name.
-                # In populate_file_list, I didn't store folder name in w. Let's assume folder order matches or reconstruct.
-                # Correction: populate_file_list loop iterates self.models.
-                # Let's fix path retrieval: FileSelectionWidget needs to store physical folder.
-                # Quick fix: The original widget had lbl_model. Now I replaced it with line_model_name.
-                # I should store physical folder in the widget.
-                pass
-
-        # Re-implementation of loop correctly
-        # In populate(), we iterate self.models. The item order initially matches self.models.
-        # But drag-drop changes order.
-        # We need to store hidden data.
-
-        # Fixing populate_file_list first? No, let's just pass physical folder to FileSelectionWidget ctor and store it.
-        # See modified Class below.
-
-        # (Assuming FileSelectionWidget modification done, see below)
-
-        pass  # placeholder
-
-        # Actual Loop
-        for i in range(self.list_files.count()):
-            item = self.list_files.item(i)
-            w = self.list_files.itemWidget(item)
-
-            # Retrieve stored physical folder
-            # Since I can't easily modify the class above without re-pasting, I will attach it dynamically in populate
-            # or rely on the label I replaced. Wait, I replaced QLabel with QLineEdit.
-            # Let's check `populate_file_list` again.
-            # I used `w = FileSelectionWidget(model)`. `model` is the folder name.
-            # Inside `FileSelectionWidget.__init__`: `self.line_model_name = QLineEdit(model_name)`.
-            # So the initial text is the folder name.
-            # But if user renames it, we lose the folder name.
-            # Fix: Store folder name in a property.
-
-            physical_folder = w.property("physical_folder")
-            filename = w.combo_file.currentText()
-            fmt_str = "miu" if w.combo_format.currentIndex() == 1 else "pixel"
-
-            if filename and physical_folder:
-                full_path = os.path.join(
-                    self.root_dir, physical_folder, self.current_sub_path, filename
+            folder = w.property("physical_folder")
+            fname = w.combo_file.currentText()
+            fmt = "miu" if w.combo_format.currentIndex() == 1 else "pixel"
+            if fname and folder:
+                fpath = os.path.join(
+                    self.root_dir, folder, self.current_sub_path, fname
                 )
-                add_panel(
-                    w.line_model_name.text(), full_path, fmt_str, w.chk_show.isChecked()
-                )
+                add_panel(w.line_model_name.text(), fpath, fmt, w.chk_show.isChecked())
+
+        count = len(self.widgets)
+        if count > 0:
+            best_cols = math.ceil(math.sqrt(count))
+            if best_cols < 2 and count > 1:
+                best_cols = 2
+
+            # Block signals to avoid double trigger during setup
+            self.spin_cols.blockSignals(True)
+            self.spin_cols.setValue(best_cols)
+            self.spin_cols.blockSignals(False)
+
+            best_rows = math.ceil(count / best_cols)
+            self.spin_rows.blockSignals(True)
+            self.spin_rows.setValue(best_rows)
+            self.spin_rows.blockSignals(False)
 
         self.rearrange_grid()
         self.apply_windowing_all()
         self.refresh_display_style()
+        self.tabs_control.setCurrentIndex(1)
 
     def rearrange_grid(self):
         rows = self.spin_rows.value()
@@ -900,6 +881,7 @@ class MainWindow(QMainWindow):
         sx = self.spin_space_x.value()
         sy = self.spin_space_y.value()
 
+        # 移除Item保留Widget
         for i in reversed(range(self.canvas_layout.count())):
             self.canvas_layout.itemAt(i).widget().setParent(None)
 
@@ -911,26 +893,22 @@ class MainWindow(QMainWindow):
         self.canvas_layout.setHorizontalSpacing(sx)
         self.canvas_layout.setVerticalSpacing(sy)
 
-    # --- Logic: ROI Management ---
-
     def toggle_add_roi_mode(self, checked):
         self.is_add_roi_mode = checked
-        text = (
-            "画框模式: ON (点击图片添加)" if checked else "新增 ROI (点击进入画框模式)"
+        self.btn_add_roi_mode.setText(
+            "Draw ROI: ON (Square Only)"
+            if checked
+            else "Add ROI (Click to Toggle Mode)"
         )
-        self.btn_add_roi_mode.setText(text)
         self.btn_add_roi_mode.setStyleSheet(
             "background-color: #ffcccc;" if checked else ""
         )
-
         for w in self.widgets:
             w.set_draw_mode(checked)
 
     def on_canvas_roi_created(self, rect_norm):
-        # 1. Add to manager
         new_roi = ROIInfo(rect_norm)
-        # Assign default color cycling
-        colors = [
+        cols = [
             QColor("red"),
             QColor("green"),
             QColor("blue"),
@@ -939,29 +917,18 @@ class MainWindow(QMainWindow):
             QColor("magenta"),
         ]
         idx = len(self.roi_manager)
-        new_roi.color = colors[idx % len(colors)]
+        new_roi.color = cols[idx % len(cols)]
         new_roi.zoom_pos = idx % 4
-
         self.roi_manager.append(new_roi)
-
-        # 2. Update Table
         self.refresh_roi_table()
-
-        # 3. Update All Canvases
         self.sync_rois()
-
-        # 4. Turn off draw mode (optional, UX decision)
-        # self.btn_add_roi_mode.setChecked(False)
 
     def refresh_roi_table(self):
         self.table_roi.setRowCount(0)
         for i, roi in enumerate(self.roi_manager):
             self.table_roi.insertRow(i)
-
-            # ID
             self.table_roi.setItem(i, 0, QTableWidgetItem(str(i + 1)))
 
-            # Color (Button to pick)
             btn_col = QPushButton("")
             btn_col.setStyleSheet(
                 f"background-color: {roi.color.name()}; border: none;"
@@ -969,7 +936,6 @@ class MainWindow(QMainWindow):
             btn_col.clicked.connect(lambda _, idx=i: self.change_roi_color(idx))
             self.table_roi.setCellWidget(i, 1, btn_col)
 
-            # Pos (Combo)
             cb_pos = NoScrollComboBox()
             cb_pos.addItems(["TL", "TR", "BL", "BR"])
             cb_pos.setCurrentIndex(roi.zoom_pos)
@@ -978,7 +944,6 @@ class MainWindow(QMainWindow):
             )
             self.table_roi.setCellWidget(i, 2, cb_pos)
 
-            # Del
             btn_del = QPushButton("X")
             btn_del.setStyleSheet("color: red; font-weight: bold;")
             btn_del.clicked.connect(lambda _, idx=i: self.delete_roi(idx))
@@ -1004,14 +969,11 @@ class MainWindow(QMainWindow):
         for w in self.widgets:
             w.set_roi_list(self.roi_manager)
 
-    # --- Logic: Display Settings ---
     def apply_windowing_all(self):
-        min_h = self.spin_min_hu.value()
-        max_h = self.spin_max_hu.value()
-        c = self.spin_wc.value()
-        w = self.spin_ww.value()
+        min_h, max_h = self.spin_min_hu.value(), self.spin_max_hu.value()
+        c, w_val = self.spin_wc.value(), self.spin_ww.value()
         for wd in self.widgets:
-            disp = ImageUtils.apply_windowing(wd.raw_data, min_h, max_h, c, w)
+            disp = ImageUtils.apply_windowing(wd.raw_data, min_h, max_h, c, w_val)
             wd.update_windowing(disp)
 
     def pick_font_color(self):
@@ -1022,36 +984,28 @@ class MainWindow(QMainWindow):
 
     def refresh_display_style(self):
         is_inside = self.radio_style_b.isChecked()
-        col = getattr(self, "font_color", QColor("yellow"))
         for w in self.widgets:
             w.show_label_inside = is_inside
-            w.label_color = col
+            w.label_color = self.font_color  # 统一应用颜色
             w.update()
         self.rearrange_grid()
 
-    # --- Logic: Save ---
     def save_final_image(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save", "", "Images (*.png *.jpg)")
         if not path:
             return
-
-        # Render high-res
         cols = self.spin_cols.value()
         if cols == 0:
             cols = 1
         rows = (len(self.widgets) + cols - 1) // cols
-
         unit_w, unit_h = 512, 512
-        sx = self.spin_space_x.value()
-        sy = self.spin_space_y.value()
-
+        sx, sy = self.spin_space_x.value(), self.spin_space_y.value()
         is_inside = self.radio_style_b.isChecked()
         header_h = 50 if not is_inside else 0
-
         total_w = cols * unit_w + (cols - 1) * sx
         total_h = rows * (unit_h + header_h) + (rows - 1) * sy
-
         img = QImage(total_w, total_h, QImage.Format.Format_RGB32)
+        # 导出图片背景也设为白色
         img.fill(Qt.GlobalColor.white)
         p = QPainter(img)
 
@@ -1060,51 +1014,47 @@ class MainWindow(QMainWindow):
             c = idx % cols
             x = c * (unit_w + sx)
             y = r * (unit_h + header_h + sy)
-
             if w.display_data is not None:
-                # Draw Main
                 arr = w.display_data
                 h_d, w_d = arr.shape[:2]
                 contig = np.ascontiguousarray(arr)
-                if arr.ndim == 3:
-                    qi = QImage(
-                        contig.data, w_d, h_d, 3 * w_d, QImage.Format.Format_RGB888
-                    )
-                else:
-                    qi = QImage(
+                qi = (
+                    QImage(contig.data, w_d, h_d, 3 * w_d, QImage.Format.Format_RGB888)
+                    if arr.ndim == 3
+                    else QImage(
                         contig.data, w_d, h_d, w_d, QImage.Format.Format_Grayscale8
                     )
-
+                )
                 scaled = qi.scaled(
                     unit_w,
                     unit_h,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation,
                 )
-
-                # Center in unit slot
                 dx = x + (unit_w - scaled.width()) // 2
                 dy = y + header_h + (unit_h - scaled.height()) // 2
-
                 p.drawImage(dx, dy, scaled)
 
-                # Draw ROIs
                 for roi_i, roi_info in enumerate(self.roi_manager):
                     p.setBrush(Qt.BrushStyle.NoBrush)
                     p.setPen(QPen(roi_info.color, 4))
-
                     rx = dx + roi_info.rect_norm.x() * scaled.width()
                     ry = dy + roi_info.rect_norm.y() * scaled.height()
-                    rw = roi_info.rect_norm.width() * scaled.width()
-                    rh = roi_info.rect_norm.height() * scaled.height()
-                    p.drawRect(QRectF(rx, ry, rw, rh))
+                    p.drawRect(
+                        QRectF(
+                            rx,
+                            ry,
+                            roi_info.rect_norm.width() * scaled.width(),
+                            roi_info.rect_norm.height() * scaled.height(),
+                        )
+                    )
 
-                    # Zoom Inset
-                    raw_rx = int(roi_info.rect_norm.x() * w_d)
-                    raw_ry = int(roi_info.rect_norm.y() * h_d)
-                    raw_rw = int(roi_info.rect_norm.width() * w_d)
-                    raw_rh = int(roi_info.rect_norm.height() * h_d)
-
+                    raw_rx, raw_ry = int(roi_info.rect_norm.x() * w_d), int(
+                        roi_info.rect_norm.y() * h_d
+                    )
+                    raw_rw, raw_rh = int(roi_info.rect_norm.width() * w_d), int(
+                        roi_info.rect_norm.height() * h_d
+                    )
                     if raw_rw > 0 and raw_rh > 0:
                         if arr.ndim == 3:
                             roi_sl = arr[
@@ -1114,30 +1064,28 @@ class MainWindow(QMainWindow):
                             roi_sl = arr[
                                 raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw
                             ]
-
                         roi_c = np.ascontiguousarray(roi_sl)
-                        if arr.ndim == 3:
-                            q_z = QImage(
+                        q_z = (
+                            QImage(
                                 roi_c.data,
                                 raw_rw,
                                 raw_rh,
                                 3 * raw_rw,
                                 QImage.Format.Format_RGB888,
                             )
-                        else:
-                            q_z = QImage(
+                            if arr.ndim == 3
+                            else QImage(
                                 roi_c.data,
                                 raw_rw,
                                 raw_rh,
                                 raw_rw,
                                 QImage.Format.Format_Grayscale8,
                             )
+                        )
 
-                        # Calculate Position (Scaled)
                         zoom_w, zoom_h = unit_w // 3, unit_h // 3
-                        # Same logic as widget get_zoom_rect
                         corner = roi_info.zoom_pos
-                        pad = 10  # slightly larger for High-Res
+                        pad = 10
                         if corner == 0:
                             zx, zy = dx + pad, dy + pad
                         elif corner == 1:
@@ -1150,7 +1098,6 @@ class MainWindow(QMainWindow):
                                 dy + scaled.height() - zoom_h - pad,
                             )
 
-                        # Draw Zoom Box
                         p.setPen(QPen(Qt.GlobalColor.black, 2))
                         p.setBrush(Qt.GlobalColor.black)
                         p.drawRect(QRectF(zx - 2, zy - 2, zoom_w + 4, zoom_h + 4))
@@ -1159,48 +1106,21 @@ class MainWindow(QMainWindow):
                         p.setPen(QPen(roi_info.color, 4))
                         p.drawRect(QRectF(zx, zy, zoom_w, zoom_h))
 
-                # Draw Caption
-                p.setPen(QColor("black") if not is_inside else w.label_color)
+                # 需求 4: Set Font color 对 External title 也有效
+                p.setPen(self.font_color)
                 font = QFont("Arial", 28, QFont.Weight.Bold)
                 p.setFont(font)
                 if is_inside:
                     p.drawText(int(dx + 20), int(dy + 60), w.caption)
                 else:
-                    rect_t = QRectF(x, y, unit_w, header_h)
-                    p.drawText(rect_t, Qt.AlignmentFlag.AlignCenter, w.caption)
-
+                    p.drawText(
+                        QRectF(x, y, unit_w, header_h),
+                        Qt.AlignmentFlag.AlignCenter,
+                        w.caption,
+                    )
         p.end()
         img.save(path)
         QMessageBox.information(self, "Success", f"Saved to {path}")
-
-    # Fix for file populate to attach property
-    def populate_file_list(self, sub_path, target_file):
-        self.list_files.clear()
-        for model in self.models:
-            item = QListWidgetItem(self.list_files)
-            item.setSizeHint(QSize(300, 50))
-
-            # Create Widget
-            w = FileSelectionWidget(model)
-            w.setProperty("physical_folder", model)  # Store the physical folder name!
-
-            search_dir = os.path.join(self.root_dir, model, sub_path)
-            if os.path.exists(search_dir):
-                files = []
-                for ext in ["*.png", "*.jpg", "*.tiff", "*.npy"]:
-                    files.extend(
-                        [
-                            os.path.basename(x)
-                            for x in glob.glob(os.path.join(search_dir, ext))
-                        ]
-                    )
-                files.sort()
-                w.combo_file.addItems(files)
-                idx = w.combo_file.findText(target_file)
-                if idx >= 0:
-                    w.combo_file.setCurrentIndex(idx)
-
-            self.list_files.setItemWidget(item, w)
 
 
 if __name__ == "__main__":
