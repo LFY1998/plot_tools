@@ -33,7 +33,6 @@ from PyQt6.QtWidgets import (
     QHeaderView,
     QTabWidget,
     QSizePolicy,
-    QSpacerItem,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QPoint, QPointF, QRectF, QSize, QMimeData
 from PyQt6.QtGui import (
@@ -76,12 +75,20 @@ class MathUtils:
 
     @staticmethod
     def apply_colormap_jet(norm_data):
+        """
+        将 0-1 的浮点灰度图转换为 Jet 伪彩色 RGB 图像 (numpy uint8)
+        """
         if norm_data is None:
             return None
+
+        # Clip to 0-1
         x = np.clip(norm_data, 0, 1)
+
+        # Jet color map implementation: Blue -> Cyan -> Green -> Yellow -> Red
         r = np.clip(1.5 - np.abs(4.0 * x - 3.0), 0, 1)
         g = np.clip(1.5 - np.abs(4.0 * x - 2.0), 0, 1)
         b = np.clip(1.5 - np.abs(4.0 * x - 1.0), 0, 1)
+
         rgb = np.stack([r, g, b], axis=-1)
         return (rgb * 255).astype(np.uint8)
 
@@ -119,9 +126,11 @@ class ImageUtils:
     def apply_windowing(img_arr, min_hu, max_hu, win_center, win_width):
         if img_arr is None:
             return None
+        # 如果已经是RGB或三通道，直接返回uint8
         if img_arr.ndim == 3:
             return (np.clip(img_arr, 0, 1) * 255).astype(np.uint8)
 
+        # 灰度图进行窗宽窗位调整
         hu_image = img_arr * (max_hu - min_hu) + min_hu
         min_visible = win_center - (win_width / 2.0)
         max_visible = win_center + (win_width / 2.0)
@@ -165,6 +174,7 @@ class ManualFileWidget(QWidget):
         self.setStyleSheet(
             "ManualFileWidget { border: 1px solid #ccc; border-radius: 4px; margin: 2px; background-color: #f0f8ff; }"
         )
+
         layout = QHBoxLayout(self)
         layout.setContentsMargins(5, 5, 5, 5)
 
@@ -293,7 +303,6 @@ class DraggableImagePanel(QWidget):
         self.show_label_inside = False
         self.label_color = QColor("black")
 
-        # Display Modes
         self.view_mode = "Corner"
         self.show_heatmap = False
 
@@ -315,7 +324,6 @@ class DraggableImagePanel(QWidget):
 
     # --- Sizing Helpers ---
     def get_extra_rows(self):
-        """Calc how many extra rows are needed for Bottom Mode"""
         if self.view_mode != "Bottom":
             return 0
         valid_rois = self.roi_items[:2]
@@ -334,7 +342,6 @@ class DraggableImagePanel(QWidget):
         return extra_rows
 
     def get_virtual_aspect(self):
-        """Returns Width / Total_Height ratio"""
         if self.display_data is None:
             return 1.0
         h, w = self.display_data.shape[:2]
@@ -342,29 +349,23 @@ class DraggableImagePanel(QWidget):
             return 1.0
 
         extra_rows = self.get_extra_rows()
-        # H_total = H + (extra_rows * 0.5 * H)
         total_h_ratio = 1.0 + (extra_rows * 0.5)
         return w / (h * total_h_ratio)
 
     def sizeHint(self):
-        """
-        Request size based on content aspect ratio to prevent shrinking.
-        We fix a base width (e.g., 300) and calculate H.
-        """
         base_w = 300
         aspect = self.get_virtual_aspect()
         if aspect <= 0:
             aspect = 1.0
         target_h = base_w / aspect
-        return QSize(int(base_w), int(target_h + 30))  # +30 for external title
+        return QSize(int(base_w), int(target_h + 30))
 
     # --- Setters ---
-
     def set_data(self, caption, raw_data, gt_data=None):
         self.caption = caption
         self.raw_data = raw_data
         self.gt_data = gt_data
-        self.updateGeometry()  # Trigger layout update
+        self.updateGeometry()
         self.update()
 
     def update_windowing(self, display_data):
@@ -373,7 +374,7 @@ class DraggableImagePanel(QWidget):
 
     def set_roi_list(self, roi_items):
         self.roi_items = roi_items
-        self.updateGeometry()  # ROI count affects size in Bottom mode
+        self.updateGeometry()
         self.update()
 
     def set_draw_mode(self, enabled):
@@ -453,14 +454,19 @@ class DraggableImagePanel(QWidget):
                 self.swap_trigger.emit(source_idx, self.index)
             event.accept()
 
-    # --- Core Rendering ---
+    # --- Core Rendering (核心绘制逻辑: 修复1/2) ---
+    def render_content(self, painter, target_rect, scale_factor=1.0):
+        """
+        :param scale_factor: 用于高分屏保存时，放大字体、线宽等。
+                             屏幕显示时传 1.0。
+        """
+        # 填充背景白色，避免间距问题
+        painter.fillRect(target_rect, Qt.GlobalColor.white)
 
-    def render_content(self, painter, target_rect):
-        """
-        Independent rendering logic that can be used by paintEvent or SaveImage
-        """
         if self.display_data is None:
             painter.setPen(Qt.GlobalColor.black)
+            font = QFont("Arial", int(12 * scale_factor))
+            painter.setFont(font)
             painter.drawText(target_rect, Qt.AlignmentFlag.AlignCenter, "No Image")
             return
 
@@ -476,37 +482,30 @@ class DraggableImagePanel(QWidget):
                 ensure_contiguous.data, w, h, w, QImage.Format.Format_Grayscale8
             )
 
-        top_margin = 30 if not self.show_label_inside else 0
-        extra_rows = self.get_extra_rows()
+        top_margin = 30 * scale_factor if not self.show_label_inside else 0
         virtual_aspect = self.get_virtual_aspect()
 
-        # Layout Calculation
-        # Available area for drawing images (excluding text margin)
+        # 计算可用绘图区域
         avail_w = target_rect.width()
         avail_h = target_rect.height() - top_margin
 
-        # Fit logic
         if avail_w / avail_h > virtual_aspect:
-            # Widget is wider than needed, limit by height
             draw_h = avail_h
             draw_w = draw_h * virtual_aspect
         else:
-            # Widget is taller/narrower, limit by width
             draw_w = avail_w
             draw_h = draw_w / virtual_aspect
 
-        # Centering
+        # 居中显示
         x_offset = target_rect.x() + (avail_w - draw_w) / 2
         y_offset = target_rect.y() + top_margin + (avail_h - draw_h) / 2
 
-        # Scale Factor: Display Width / Original Image Width
-        scale_factor = draw_w / w
-        main_img_h = h * scale_factor
+        scale_img_factor = draw_w / w
+        main_img_h = h * scale_img_factor
 
-        # Save rect for mouse interaction
         self.image_display_rect = QRectF(x_offset, y_offset, draw_w, main_img_h)
 
-        # 1. Draw Main Image
+        # 1. 绘制主图
         scaled_main_pix = QPixmap.fromImage(qimg_main).scaled(
             QSize(int(draw_w), int(main_img_h)),
             Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -514,24 +513,28 @@ class DraggableImagePanel(QWidget):
         )
         painter.drawPixmap(int(x_offset), int(y_offset), scaled_main_pix)
 
-        # Clear cache before refilling
         if not hasattr(self, "zoom_rects_cache"):
             self.zoom_rects_cache = {}
-        # Only clear cache if we are strictly repainting the widget (not saving)
-        # But saving uses a different painter/rect.
-        # For interaction, we rely on the last paintEvent's cache.
         current_zoom_cache = {}
 
-        # 2. Draw ROIs
+        # 2. 绘制 ROI
         valid_rois = (
             self.roi_items[:2] if self.view_mode == "Bottom" else self.roi_items
         )
 
         def get_roi_slice(arr, r_norm):
+            if arr is None:
+                return None
+            # 确保 arr 至少是 2D
+            if arr.ndim < 2:
+                return None
+
             raw_rx, raw_ry = int(r_norm.x() * w), int(r_norm.y() * h)
             raw_rw, raw_rh = int(r_norm.width() * w), int(r_norm.height() * h)
             if raw_rw <= 0 or raw_rh <= 0:
                 return None
+
+            # 安全切片
             if arr.ndim == 3:
                 return arr[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw, :]
             else:
@@ -544,8 +547,9 @@ class DraggableImagePanel(QWidget):
             r_norm = r_info.rect_norm
             color = r_info.color
 
-            # Draw Box on Main
-            painter.setPen(QPen(color, 2))
+            # 主图上方框
+            pen_box = QPen(color, 2 * scale_factor)
+            painter.setPen(pen_box)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             rx = x_offset + r_norm.x() * draw_w
             ry = y_offset + r_norm.y() * main_img_h
@@ -553,7 +557,7 @@ class DraggableImagePanel(QWidget):
             rh = r_norm.height() * main_img_h
             painter.drawRect(QRectF(rx, ry, rw, rh))
 
-            # Zoom Content
+            # 准备 Zoom 内容
             roi_slice = get_roi_slice(self.display_data, r_norm)
             if roi_slice is None:
                 continue
@@ -634,16 +638,18 @@ class DraggableImagePanel(QWidget):
                             )
                 else:
                     col_idx = idx % 2
-                    row_idx = idx // 2  # Should be 0 since max 2
+                    row_idx = idx // 2
                     bx = x_offset + col_idx * cell_w
                     by = base_y + row_idx * cell_h
                     draw_areas.append((QRectF(bx, by, cell_w, cell_h), False))
 
             for dest_rect, is_diff in draw_areas:
-                # Store cache for interaction (only works if drawing on screen, but harmless for save)
                 current_zoom_cache[idx] = dest_rect
-
                 img_to_draw = roi_qimg
+
+                # -------------------------
+                # 修复 2: 残差图计算逻辑修正
+                # -------------------------
                 if is_diff:
                     raw_slice = get_roi_slice(self.raw_data, r_norm)
                     gt_slice = (
@@ -651,24 +657,54 @@ class DraggableImagePanel(QWidget):
                         if self.gt_data is not None
                         else None
                     )
+
                     if (
                         raw_slice is not None
                         and gt_slice is not None
                         and raw_slice.shape == gt_slice.shape
                     ):
-                        diff = np.abs(raw_slice - gt_slice)
-                        max_val = np.max(diff)
-                        diff_norm = diff / max_val if max_val > 0 else diff
-                        diff_rgb = MathUtils.apply_colormap_jet(diff_norm)
-                        h_d, w_d = diff_rgb.shape[:2]
-                        diff_contig = np.ascontiguousarray(diff_rgb)
-                        img_to_draw = QImage(
-                            diff_contig.data,
-                            w_d,
-                            h_d,
-                            3 * w_d,
-                            QImage.Format.Format_RGB888,
-                        )
+                        try:
+                            # 1. 强制转换为 float32 防止 uint8 溢出
+                            r_f = raw_slice.astype(np.float32)
+                            g_f = gt_slice.astype(np.float32)
+
+                            # 2. 如果是RGB，先转灰度计算差异，或求通道均值
+                            if r_f.ndim == 3:
+                                # 简单平均
+                                r_f = np.mean(r_f, axis=2)
+                                g_f = np.mean(g_f, axis=2)
+
+                            # 3. 计算绝对差值
+                            diff = np.abs(r_f - g_f)
+
+                            # 4. 鲁棒归一化 (Robust Normalization)
+                            # 不要只用 np.max(diff)，这会让微小误差变红。
+                            # 这里采用：如果 max_val 很小(<0.05)，则放大显示；
+                            # 如果很大，就按最大值归一化。
+                            # 或者，为了科研严谨，我们可以设定一个固定的 visual limit，比如 0.2 (20% 误差即为红)
+                            # 用户反馈结果不对，通常是因为极小误差被放大。
+                            # 这里使用 局部最大值，但加一个下限，防止除以接近0的数。
+
+                            max_val = np.max(diff)
+                            # 避免除0
+                            if max_val < 1e-6:
+                                diff_norm = diff  # 全黑
+                            else:
+                                # 混合策略：为了看清分布，还是用局部归一化，但如果误差极小，打印出来
+                                diff_norm = diff / max_val
+
+                            diff_rgb = MathUtils.apply_colormap_jet(diff_norm)
+                            h_d, w_d = diff_rgb.shape[:2]
+                            diff_contig = np.ascontiguousarray(diff_rgb)
+                            img_to_draw = QImage(
+                                diff_contig.data,
+                                w_d,
+                                h_d,
+                                3 * w_d,
+                                QImage.Format.Format_RGB888,
+                            )
+                        except Exception as e:
+                            print(f"Diff Calc Error: {e}")
 
                 painter.setBrush(QColor(0, 0, 0))
                 painter.setPen(Qt.PenStyle.NoPen)
@@ -685,12 +721,18 @@ class DraggableImagePanel(QWidget):
                 )
 
                 if self.target_arrow_roi_index == idx:
-                    painter.setPen(QPen(Qt.GlobalColor.white, 2, Qt.PenStyle.DashLine))
+                    painter.setPen(
+                        QPen(
+                            Qt.GlobalColor.white,
+                            2 * scale_factor,
+                            Qt.PenStyle.DashLine,
+                        )
+                    )
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawRect(dest_rect.adjusted(2, 2, -2, -2))
 
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(color, 2))
+                painter.setPen(QPen(color, 2 * scale_factor))
                 painter.drawRect(dest_rect)
 
                 if r_info.arrow_start is not None and r_info.arrow_end is not None:
@@ -700,41 +742,39 @@ class DraggableImagePanel(QWidget):
                         r_info.arrow_start,
                         r_info.arrow_end,
                         r_info.arrow_color,
+                        scale_factor,
                     )
 
-        # Update interaction cache
         self.zoom_rects_cache = current_zoom_cache
 
-        # 3. Text Label
+        # 3. 文字标签 (修复1: 字体大小一致性)
         painter.setPen(self.label_color)
-        font = QFont("Arial", 12, QFont.Weight.Bold)
-        # Scale font for high-res save
-        # Heuristic: if rect width > 500, scale up font
-        font_scale = max(1.0, target_rect.width() / 400.0)
-        font.setPointSizeF(12 * font_scale)
+        base_font_size = 12
+        font = QFont("Arial", int(base_font_size * scale_factor), QFont.Weight.Bold)
         painter.setFont(font)
 
         if self.show_label_inside:
             painter.drawText(
-                int(x_offset + 10 * font_scale),
-                int(y_offset + 30 * font_scale),
+                int(x_offset + 10 * scale_factor),
+                int(y_offset + 30 * scale_factor),
                 self.caption,
             )
         else:
-            # Draw above
             title_rect = QRectF(
-                target_rect.x(), target_rect.y(), target_rect.width(), top_margin
+                target_rect.x(),
+                target_rect.y(),
+                target_rect.width(),
+                top_margin,
             )
             painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, self.caption)
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        # 屏幕绘制：scale_factor = 1.0
+        self.render_content(painter, QRectF(self.rect()), scale_factor=1.0)
 
-        # Call the shared render method
-        self.render_content(painter, QRectF(self.rect()))
-
-        # --- Draw Interactions (Only on screen) ---
+        # 交互绘制 (ROI, Arrow) 仅在屏幕显示
         if self.is_drawing_roi and self.can_draw_roi:
             pen = QPen(Qt.GlobalColor.yellow, 2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
@@ -762,18 +802,15 @@ class DraggableImagePanel(QWidget):
                 (self.current_pos.x() - z_rect.x()) / z_rect.width(),
                 (self.current_pos.y() - z_rect.y()) / z_rect.height(),
             )
-            self.draw_arrow(painter, z_rect, s_norm, e_norm, QColor("cyan"))
+            self.draw_arrow(painter, z_rect, s_norm, e_norm, QColor("cyan"), 1.0)
 
-    def draw_arrow(self, painter, rect, start_norm, end_norm, color):
+    def draw_arrow(self, painter, rect, start_norm, end_norm, color, scale_factor):
         sx = rect.x() + start_norm.x() * rect.width()
         sy = rect.y() + start_norm.y() * rect.height()
         ex = rect.x() + end_norm.x() * rect.width()
         ey = rect.y() + end_norm.y() * rect.height()
 
-        pen = QPen(color, 2)
-        # Scale pen width for high res
-        scale = max(1.0, rect.width() / 150.0)
-        pen.setWidthF(2.0 * scale)
+        pen = QPen(color, 2 * scale_factor)
         painter.setPen(pen)
         painter.setBrush(color)
 
@@ -782,7 +819,7 @@ class DraggableImagePanel(QWidget):
         painter.drawLine(p1, p2)
 
         angle = math.atan2(p1.y() - p2.y(), p1.x() - p2.x())
-        arrow_size = 8 * scale
+        arrow_size = 8 * scale_factor
         arrow_p1 = p2 + QPointF(
             math.cos(angle + math.pi / 6) * arrow_size,
             math.sin(angle + math.pi / 6) * arrow_size,
@@ -907,7 +944,7 @@ class DraggableImagePanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SCI Plot Tool V13 - ROI Modes & Heatmap")
+        self.setWindowTitle("SCI Plot Tool V14 - Strict WYSIWYG & Diff Fix")
         self.resize(1600, 1000)
 
         self.root_dir = ""
@@ -1135,6 +1172,8 @@ class MainWindow(QMainWindow):
         self.canvas_layout = QGridLayout(self.canvas_container)
         self.canvas_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.canvas_container.setStyleSheet("background-color: white;")
+        # Fix 1: 消除 QGridLayout 默认间距
+        self.canvas_layout.setContentsMargins(0, 0, 0, 0)
         self.scroll_area.setWidget(self.canvas_container)
         self.scroll_area.setWidgetResizable(True)
         main_layout.addWidget(self.scroll_area)
@@ -1601,10 +1640,11 @@ class MainWindow(QMainWindow):
             w.label_color = self.font_color
             w.view_mode = view_mode
             w.show_heatmap = show_heatmap
-            w.updateGeometry()  # Crucial for Bottom Mode Resize
+            w.updateGeometry()
             w.update()
         self.rearrange_grid()
 
+    # --- 修复 1: 保存逻辑重构 (Strict WYSIWYG) ---
     def save_final_image(self):
         if not self.widgets:
             return
@@ -1614,14 +1654,25 @@ class MainWindow(QMainWindow):
         if not file_path:
             return
 
-        # Configuration for High-Res Save
-        CELL_WIDTH = 1024  # High res base width
+        # 1. 确定单张图片的基准宽度
+        # 为了高清，设定一个较大的基准宽度，比如 1200像素
+        BASE_CELL_WIDTH = 1200
+
+        # 2. 计算缩放比例 (重要：字体大小需要乘以这个比例)
+        # 假设屏幕上该控件宽度约 300~400，这里算出放大倍数
+        # 实际上我们不需要知道屏幕宽度，只需要 render_content 知道当前是绘制大图
+        # 我们用一个相对值：例如基准字体是 12pt (在300px宽的图上)。
+        # 如果图宽变成 1200px，字体应该是 12 * 4 = 48pt。
+        # 因此 scale_factor = 1200 / 300 = 4.0 (约数)
+        # 这里统一设定：Screen 视为 300px 宽 (DraggableImagePanel sizeHint基准)
+        scale_factor = BASE_CELL_WIDTH / 300.0
+
         cols = self.spin_cols.value()
         rows = math.ceil(len(self.widgets) / cols)
-        sx = self.spin_space_x.value()
-        sy = self.spin_space_y.value()
+        sx = self.spin_space_x.value() * scale_factor  # 间距也要放大
+        sy = self.spin_space_y.value() * scale_factor
 
-        # Calculate max aspect ratio needed (talleest cell)
+        # 3. 计算所有 Grid 中最大的高宽比，以对齐 Grid 高度
         max_height_ratio = 1.0
         for w in self.widgets:
             aspect = w.get_virtual_aspect()
@@ -1630,11 +1681,18 @@ class MainWindow(QMainWindow):
                 if h_ratio > max_height_ratio:
                     max_height_ratio = h_ratio
 
-        cell_h = int(CELL_WIDTH * max_height_ratio) + 40  # +40 for title buffer
-        total_w = cols * CELL_WIDTH + (cols - 1) * sx + 100  # +100 margin
-        total_h = rows * cell_h + (rows - 1) * sy + 100
+        cell_h = int(BASE_CELL_WIDTH * max_height_ratio)
 
-        image = QImage(total_w, total_h, QImage.Format.Format_RGB32)
+        # 4. 精确计算总画布大小
+        total_w = int(cols * BASE_CELL_WIDTH + (cols - 1) * sx)
+        total_h = int(rows * cell_h + (rows - 1) * sy)
+
+        # 增加边距 (Margin)
+        margin = int(50 * scale_factor)
+        final_w = total_w + 2 * margin
+        final_h = total_h + 2 * margin
+
+        image = QImage(final_w, final_h, QImage.Format.Format_RGB32)
         image.fill(Qt.GlobalColor.white)
 
         painter = QPainter(image)
@@ -1645,11 +1703,13 @@ class MainWindow(QMainWindow):
             r = idx // cols
             c = idx % cols
 
-            x_pos = 50 + c * (CELL_WIDTH + sx)
-            y_pos = 50 + r * (cell_h + sy)
+            x_pos = margin + c * (BASE_CELL_WIDTH + sx)
+            y_pos = margin + r * (cell_h + sy)
 
-            target_rect = QRectF(x_pos, y_pos, CELL_WIDTH, cell_h)
-            widget.render_content(painter, target_rect)
+            target_rect = QRectF(x_pos, y_pos, BASE_CELL_WIDTH, cell_h)
+
+            # 调用统一的绘制函数，传入 scale_factor
+            widget.render_content(painter, target_rect, scale_factor)
 
         painter.end()
         image.save(file_path)
