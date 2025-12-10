@@ -294,6 +294,7 @@ class DraggableImagePanel(QWidget):
         self.raw_data = None
         self.display_data = None
         self.gt_data = None
+        self.heatmap_norm_value = None
 
         self.caption = ""
         self.roi_items = []
@@ -668,30 +669,28 @@ class DraggableImagePanel(QWidget):
                             r_f = raw_slice.astype(np.float32)
                             g_f = gt_slice.astype(np.float32)
 
-                            # 2. 如果是RGB，先转灰度计算差异，或求通道均值
+                            # 2. 如果是RGB，转灰度/均值，保持差值逻辑与基准一致
                             if r_f.ndim == 3:
-                                # 简单平均
                                 r_f = np.mean(r_f, axis=2)
                                 g_f = np.mean(g_f, axis=2)
 
                             # 3. 计算绝对差值
                             diff = np.abs(r_f - g_f)
 
-                            # 4. 鲁棒归一化 (Robust Normalization)
-                            # 不要只用 np.max(diff)，这会让微小误差变红。
-                            # 这里采用：如果 max_val 很小(<0.05)，则放大显示；
-                            # 如果很大，就按最大值归一化。
-                            # 或者，为了科研严谨，我们可以设定一个固定的 visual limit，比如 0.2 (20% 误差即为红)
-                            # 用户反馈结果不对，通常是因为极小误差被放大。
-                            # 这里使用 局部最大值，但加一个下限，防止除以接近0的数。
-
-                            max_val = np.max(diff)
-                            # 避免除0
-                            if max_val < 1e-6:
-                                diff_norm = diff  # 全黑
+                            # 4. 归一化逻辑：优先使用baseline的最大残差作为全局标准
+                            if (
+                                self.heatmap_norm_value is not None
+                                and self.heatmap_norm_value > 0
+                            ):
+                                diff_norm = np.clip(
+                                    diff / self.heatmap_norm_value, 0, 1
+                                )
                             else:
-                                # 混合策略：为了看清分布，还是用局部归一化，但如果误差极小，打印出来
-                                diff_norm = diff / max_val
+                                max_val = np.max(diff)
+                                if max_val < 1e-6:
+                                    diff_norm = diff
+                                else:
+                                    diff_norm = diff / max_val
 
                             diff_rgb = MathUtils.apply_colormap_jet(diff_norm)
                             h_d, w_d = diff_rgb.shape[:2]
@@ -1324,6 +1323,31 @@ class MainWindow(QMainWindow):
             self.gt_data_global = ImageUtils.load_processed_data(
                 self.widget_gt.full_path, fmt, is_color
             )
+        baseline_max_diff = None
+        if (
+            self.gt_data_global is not None
+            and self.widget_base.chk_enable.isChecked()
+            and self.widget_base.full_path
+        ):
+            try:
+                fmt_base = (
+                    "miu" if self.widget_base.combo_format.currentIndex() == 1 else "pixel"
+                )
+                base_data = ImageUtils.load_processed_data(
+                    self.widget_base.full_path, fmt_base, is_color
+                )
+                if base_data is not None and base_data.shape == self.gt_data_global.shape:
+                    b_f = base_data.astype(np.float32)
+                    g_f = self.gt_data_global.astype(np.float32)
+                    if b_f.ndim == 3:
+                        b_f = np.mean(b_f, axis=2)
+                        g_f = np.mean(g_f, axis=2)
+                    baseline_max_diff = float(np.max(np.abs(b_f - g_f)))
+                    print(
+                        f"Global Heatmap Standard (Baseline Max Diff): {baseline_max_diff}"
+                    )
+            except Exception as e:
+                print(f"Error calculating baseline diff: {e}")
         if self.chk_heatmap.isChecked() and self.gt_data_global is None:
             QMessageBox.warning(
                 self,
@@ -1363,6 +1387,7 @@ class MainWindow(QMainWindow):
                 panel.swap_trigger.connect(self.swap_widgets)
                 panel.arrow_drawn.connect(self.on_arrow_drawn)
                 panel.drawing_cancelled.connect(self.on_drawing_cancelled)
+                panel.heatmap_norm_value = baseline_max_diff
                 panel.associated_list_widget = list_widget_ref
                 panel.label_color = self.font_color
                 panel.set_data(name, arr, self.gt_data_global)
