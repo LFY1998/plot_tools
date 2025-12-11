@@ -5,6 +5,7 @@ import math
 import numpy as np
 from pathlib import Path
 from PIL import Image
+import json  # <--- 新增
 from PyQt6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -318,7 +319,8 @@ class DraggableImagePanel(QWidget):
         self.zoom_rects_cache = {}
 
         self.setMinimumSize(200, 200)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        # self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -360,6 +362,27 @@ class DraggableImagePanel(QWidget):
             aspect = 1.0
         target_h = base_w / aspect
         return QSize(int(base_w), int(target_h + 30))
+
+    # 将这两个方法添加到 DraggableImagePanel 类中（例如放在 sizeHint 方法下面）
+
+    def hasHeightForWidth(self):
+        # 告诉布局管理器：这个控件的高度依赖于宽度
+        return True
+
+    def heightForWidth(self, width):
+        # 根据当前给定的宽度 width，动态计算高度
+        aspect = self.get_virtual_aspect()
+        if aspect <= 0:
+            aspect = 1.0
+
+        # 计算图片部分所需的高度
+        image_h = width / aspect
+
+        # 加上额外的文字区域高度（与 render_content 逻辑保持一致）
+        # 如果文字显示在内部(show_label_inside)，则不需要额外高度，否则预留 30 像素
+        top_margin = 30 if not self.show_label_inside else 0
+
+        return int(image_h + top_margin)
 
     # --- Setters ---
     def set_data(self, caption, raw_data, gt_data=None):
@@ -462,7 +485,18 @@ class DraggableImagePanel(QWidget):
                              屏幕显示时传 1.0。
         """
         # 填充背景白色，避免间距问题
-        painter.fillRect(target_rect, Qt.GlobalColor.white)
+        # 修改签名，增加 is_transparent 参数，默认为 False
+    # 修改签名，增加 is_transparent 参数，默认为 False
+    def render_content(
+        self, painter, target_rect, scale_factor=1.0, is_transparent=False
+    ):
+        """
+        :param scale_factor: 用于高分屏保存时，放大字体、线宽等。
+        :param is_transparent: 如果为 True，则不填充背景色（实现透明底）。
+        """
+        # 只有当不是透明模式时，才填充白色背景
+        if not is_transparent:
+            painter.fillRect(target_rect, Qt.GlobalColor.white)
 
         if self.display_data is None:
             painter.setPen(Qt.GlobalColor.black)
@@ -1157,6 +1191,9 @@ class MainWindow(QMainWindow):
         grp_ct.setLayout(ct_layout)
         layout_set.addWidget(grp_ct)
 
+        self.chk_save_transparent = QCheckBox("Transparent Background (Save Only)")
+        layout_set.addWidget(self.chk_save_transparent)
+
         self.btn_save = QPushButton("Save High-Res Image")
         self.btn_save.setFixedHeight(40)
         self.btn_save.clicked.connect(self.save_final_image)
@@ -1673,31 +1710,30 @@ class MainWindow(QMainWindow):
     def save_final_image(self):
         if not self.widgets:
             return
+
+        # 1. 获取保存路径 (仅限 PNG)
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Image", "", "PNG Image (*.png);;JPEG Image (*.jpg)"
+            self, "Save Image", "", "PNG Image (*.png)"
         )
         if not file_path:
             return
 
-        # 1. 确定单张图片的基准宽度
-        # 为了高清，设定一个较大的基准宽度，比如 1200像素
-        BASE_CELL_WIDTH = 1200
+        # 强制后缀名为 .png
+        if not file_path.lower().endswith(".png"):
+            file_path += ".png"
 
-        # 2. 计算缩放比例 (重要：字体大小需要乘以这个比例)
-        # 假设屏幕上该控件宽度约 300~400，这里算出放大倍数
-        # 实际上我们不需要知道屏幕宽度，只需要 render_content 知道当前是绘制大图
-        # 我们用一个相对值：例如基准字体是 12pt (在300px宽的图上)。
-        # 如果图宽变成 1200px，字体应该是 12 * 4 = 48pt。
-        # 因此 scale_factor = 1200 / 300 = 4.0 (约数)
-        # 这里统一设定：Screen 视为 300px 宽 (DraggableImagePanel sizeHint基准)
+        # --- 获取配置 ---
+        is_transparent = self.chk_save_transparent.isChecked()
+
+        # 2. 确定尺寸参数 (保持原有高分屏逻辑)
+        BASE_CELL_WIDTH = 1200
         scale_factor = BASE_CELL_WIDTH / 300.0
 
         cols = self.spin_cols.value()
         rows = math.ceil(len(self.widgets) / cols)
-        sx = self.spin_space_x.value() * scale_factor  # 间距也要放大
+        sx = self.spin_space_x.value() * scale_factor
         sy = self.spin_space_y.value() * scale_factor
 
-        # 3. 计算所有 Grid 中最大的高宽比，以对齐 Grid 高度
         max_height_ratio = 1.0
         for w in self.widgets:
             aspect = w.get_virtual_aspect()
@@ -1707,23 +1743,26 @@ class MainWindow(QMainWindow):
                     max_height_ratio = h_ratio
 
         cell_h = int(BASE_CELL_WIDTH * max_height_ratio)
-
-        # 4. 精确计算总画布大小
         total_w = int(cols * BASE_CELL_WIDTH + (cols - 1) * sx)
         total_h = int(rows * cell_h + (rows - 1) * sy)
 
-        # 增加边距 (Margin)
         margin = int(50 * scale_factor)
         final_w = total_w + 2 * margin
         final_h = total_h + 2 * margin
 
-        image = QImage(final_w, final_h, QImage.Format.Format_RGB32)
-        image.fill(Qt.GlobalColor.white)
+        # 3. 初始化画布 (ARGB32 支持透明)
+        image = QImage(final_w, final_h, QImage.Format.Format_ARGB32)
+
+        if is_transparent:
+            image.fill(Qt.GlobalColor.transparent)  # 填充透明
+        else:
+            image.fill(Qt.GlobalColor.white)  # 填充白色
 
         painter = QPainter(image)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
+        # 4. 绘制内容
         for idx, widget in enumerate(self.widgets):
             r = idx // cols
             c = idx % cols
@@ -1733,14 +1772,55 @@ class MainWindow(QMainWindow):
 
             target_rect = QRectF(x_pos, y_pos, BASE_CELL_WIDTH, cell_h)
 
-            # 调用统一的绘制函数，传入 scale_factor
-            widget.render_content(painter, target_rect, scale_factor)
+            # 传入 is_transparent 参数
+            widget.render_content(painter, target_rect, scale_factor, is_transparent)
 
         painter.end()
-        image.save(file_path)
-        QMessageBox.information(
-            self, "Success", f"High-Res Image saved to:\n{file_path}"
-        )
+
+        # 5. 保存图片
+        save_success = image.save(file_path)
+
+        if save_success:
+            # --- 新增需求：保存 JSON 信息 ---
+            try:
+                json_path = os.path.splitext(file_path)[0] + ".json"
+
+                # 收集信息
+                template_path = ""
+                if self.current_template_filename:
+                    template_path = os.path.join(
+                        self.line_sub_path.text(), self.current_template_filename
+                    )
+
+                meta_data = {
+                    "root_dir": self.root_dir,
+                    "template_path": template_path,
+                    "sub_path": self.line_sub_path.text(),
+                    "windowing": {
+                        "level (center)": self.spin_wc.value(),
+                        "width": self.spin_ww.value(),
+                        "min_hu": self.spin_min_hu.value(),
+                        "max_hu": self.spin_max_hu.value(),
+                    },
+                    "layout": {"rows": rows, "cols": cols},
+                    "is_transparent": is_transparent,
+                }
+
+                with open(json_path, "w", encoding="utf-8") as f:
+                    json.dump(meta_data, f, indent=4, ensure_ascii=False)
+
+                QMessageBox.information(
+                    self,
+                    "Success",
+                    f"Image saved to:\n{file_path}\n\nMetadata saved to:\n{json_path}",
+                )
+            except Exception as e:
+                QMessageBox.warning(
+                    self, "Warning", f"Image saved but JSON failed:\n{e}"
+                )
+        else:
+            QMessageBox.critical(self, "Error", "Failed to save image.")
+    
 
 
 if __name__ == "__main__":
