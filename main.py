@@ -977,7 +977,7 @@ class DraggableImagePanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("SCI Plot Tool V14 - Strict WYSIWYG & Diff Fix")
+        self.setWindowTitle("SCI Plot Tool")
         self.resize(1600, 1000)
 
         self.root_dir = ""
