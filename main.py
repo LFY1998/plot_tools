@@ -1711,14 +1711,14 @@ class MainWindow(QMainWindow):
         if not self.widgets:
             return
 
-        # 1. 获取保存路径 (仅限 PNG)
+        # 1. 强制保存为 PNG
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Image", "", "PNG Image (*.png)"
         )
         if not file_path:
             return
 
-        # 强制后缀名为 .png
+        # 补全扩展名
         if not file_path.lower().endswith(".png"):
             file_path += ".png"
 
@@ -1781,7 +1781,7 @@ class MainWindow(QMainWindow):
         save_success = image.save(file_path)
 
         if save_success:
-            # --- 新增需求：保存 JSON 信息 ---
+            # --- 保存 JSON 信息 (含间距) ---
             try:
                 json_path = os.path.splitext(file_path)[0] + ".json"
 
@@ -1802,7 +1802,12 @@ class MainWindow(QMainWindow):
                         "min_hu": self.spin_min_hu.value(),
                         "max_hu": self.spin_max_hu.value(),
                     },
-                    "layout": {"rows": rows, "cols": cols},
+                    "layout": {
+                        "rows": rows,
+                        "cols": cols,
+                        "spacing_x": self.spin_space_x.value(),  # [新增] X间距
+                        "spacing_y": self.spin_space_y.value(),  # [新增] Y间距
+                    },
                     "is_transparent": is_transparent,
                 }
 
@@ -1820,7 +1825,6 @@ class MainWindow(QMainWindow):
                 )
         else:
             QMessageBox.critical(self, "Error", "Failed to save image.")
-    
 
 
 if __name__ == "__main__":
@@ -1828,3 +1832,5 @@ if __name__ == "__main__":
     window = MainWindow()
     window.show()
     sys.exit(app.exec())
+
+
