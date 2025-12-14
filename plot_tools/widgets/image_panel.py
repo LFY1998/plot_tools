@@ -15,6 +15,7 @@ from PyQt6.QtGui import (
     QDrag,
     QPolygonF,
     QKeyEvent,
+    QFontMetrics,
 )
 from PyQt6.QtWidgets import QWidget, QSizePolicy
 
@@ -378,34 +379,25 @@ class DraggableImagePanel(QWidget):
                             (QRectF(x_offset + cell_w, base_y, cell_w, cell_h), True)
                         )
                     else:
-                        if idx == 0:
-                            draw_areas.append(
-                                (QRectF(x_offset, base_y, cell_w, cell_h), False)
-                            )
-                            draw_areas.append(
-                                (
-                                    QRectF(x_offset, base_y + cell_h, cell_w, cell_h),
-                                    True,
-                                )
-                            )
-                        elif idx == 1:
-                            draw_areas.append(
-                                (
-                                    QRectF(x_offset + cell_w, base_y, cell_w, cell_h),
-                                    False,
-                                )
-                            )
-                            draw_areas.append(
-                                (
-                                    QRectF(
-                                        x_offset + cell_w,
-                                        base_y + cell_h,
-                                        cell_w,
-                                        cell_h,
-                                    ),
-                                    True,
-                                )
-                            )
+                        # 2个ROI的情况：第一行放 Zoom，第二行放 Diff
+                        col_idx = idx % 2
+                        bx = x_offset + col_idx * cell_w
+                        
+                        # 1. 第一行：显示正常的 ROI Zoom
+                        draw_areas.append((QRectF(bx, base_y, cell_w, cell_h), False))
+                        
+                        # 2. 第二行：显示 Heatmap 或 GT 图例
+                        if self.is_ground_truth:
+                            # 如果是 GT 且有 2 个 ROI，我们合并第二行
+                            # 仅在处理第一个 ROI (idx=0) 时添加这个合并区域
+                            if idx == 0:
+                                merged_rect = QRectF(x_offset, base_y + cell_h, draw_w, cell_h)
+                                draw_areas.append((merged_rect, True))
+                            # idx == 1 时不添加 Diff 区域，避免重复或覆盖
+                        else:
+                            # 非 GT，正常显示各自的 Diff
+                            by_diff = base_y + cell_h
+                            draw_areas.append((QRectF(bx, by_diff, cell_w, cell_h), True))
                 else:
                     col_idx = idx % 2
                     row_idx = idx // 2
@@ -414,9 +406,12 @@ class DraggableImagePanel(QWidget):
                     draw_areas.append((QRectF(bx, by, cell_w, cell_h), False))
 
             for dest_rect, is_diff in draw_areas:
-                current_zoom_cache[idx] = dest_rect
+                # 只有非 Diff (即 Zoom 图) 才更新缓存，用于箭头交互
+                if not is_diff:
+                    current_zoom_cache[idx] = dest_rect
+                
                 if is_diff and self.is_ground_truth:
-                    self.render_heatmap_placeholder(painter, dest_rect, scale_factor)
+                    self.render_heatmap_placeholder(painter, dest_rect, scale_factor, is_transparent)
                     if self.target_arrow_roi_index == idx:
                         painter.setPen(
                             QPen(
@@ -427,16 +422,17 @@ class DraggableImagePanel(QWidget):
                         )
                         painter.setBrush(Qt.BrushStyle.NoBrush)
                         painter.drawRect(dest_rect.adjusted(2, 2, -2, -2))
+                    
+                    # 绘制边框 (如果是合并区域，这里会画一个大边框)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.setPen(QPen(color, 2 * scale_factor))
+                    # 对于 GT 合并区域，可能不需要彩色边框，或者用黑色边框
+                    # 这里保持逻辑简单，如果是合并区域(idx=0)，用 idx=0 的颜色
+                    painter.setPen(QPen(Qt.GlobalColor.black, 1 * scale_factor))
                     painter.drawRect(dest_rect)
                     continue
 
                 img_to_draw = roi_qimg
 
-                # -------------------------
-                # 修复 2: 残差图计算逻辑修正
-                # -------------------------
                 if is_diff:
                     raw_slice = get_roi_slice(self.raw_data, r_norm)
                     gt_slice = (
@@ -720,54 +716,107 @@ class DraggableImagePanel(QWidget):
                 norm_h = h / rect.height()
                 self.roi_created.emit(QRectF(norm_x, norm_y, norm_w, norm_h))
 
-    def render_heatmap_placeholder(self, painter, rect, scale_factor):
+    def render_heatmap_placeholder(self, painter, rect, scale_factor, is_transparent):
         """Render legend placeholder for GT residual maps."""
         painter.save()
-        painter.fillRect(rect, QColor(15, 15, 15, 230))
-        painter.setPen(Qt.GlobalColor.white)
-        title_font = QFont("Arial", int(14 * scale_factor), QFont.Weight.Bold)
+
+        # 1. Background
+        if not is_transparent:
+            painter.fillRect(rect, Qt.GlobalColor.white)
+        else:
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+        
+        # 2. Border
+        painter.setPen(QPen(Qt.GlobalColor.black, 1 * scale_factor))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(rect)
+
+        # 3. Layout Calculation
+        # Margins inside the box
+        margin_x = rect.width() * 0.05
+        margin_y = rect.height() * 0.05
+        content_rect = rect.adjusted(margin_x, margin_y, -margin_x, -margin_y)
+
+        # Safety check for very small rects
+        if content_rect.height() < 10 * scale_factor or content_rect.width() < 10 * scale_factor:
+            painter.restore()
+            return
+
+        # Fonts with dynamic sizing
+        # Increase gap as requested
+        gap = 5 * scale_factor # Increased from 2
+
+        # Initial size estimation based on height
+        max_h = content_rect.height()
+        # [Fix 2] Also consider width for font sizing
+        # Base estimate: height based
+        base_title_h = min(14 * scale_factor, max_h * 0.25)
+        base_label_h = min(12 * scale_factor, max_h * 0.2)
+        
+        # Function to find fitting font size
+        def get_fitting_font(text, base_size, is_bold=False):
+            size = int(base_size)
+            while size > 4:
+                font = QFont("Arial", size, QFont.Weight.Bold if is_bold else QFont.Weight.Normal)
+                fm = QFontMetrics(font)
+                w = fm.horizontalAdvance(text)
+                # Ensure text width fits within content width
+                if w < content_rect.width():
+                    return font, size, fm.height()
+                size -= 1
+            return QFont("Arial", 4, QFont.Weight.Bold if is_bold else QFont.Weight.Normal), 4, QFontMetrics(QFont("Arial", 4)).height()
+
+        title_text = "residual map"
+        title_font, title_size, h_title = get_fitting_font(title_text, base_title_h, is_bold=True)
+        
+        # For labels, we check "0" and "1.0" (or max val) together roughly
+        # usually numbers are shorter, but we check just in case
+        max_val_str = f"{self.heatmap_norm_value:.3g}" if self.heatmap_norm_value else "1.0"
+        # Check combined width of "0" and max_val_str with some spacing, though they are on left/right
+        # Just check max_val_str against half width to be safe
+        label_font, label_size, h_label = get_fitting_font(max_val_str, base_label_h, is_bold=False)
+        
+        # Determine Bar Height
+        needed_fixed = h_title + h_label + 2 * gap
+        available_bar = content_rect.height() - needed_fixed
+        
+        # If space is too tight
+        if available_bar < 5 * scale_factor:
+            available_bar = 5 * scale_factor
+            
+        bar_h = min(available_bar, max(15 * scale_factor, rect.height() * 0.15))
+        
+        # Calculate vertical start to center the block
+        total_block_h = h_title + gap + bar_h + gap + h_label
+        y_start = content_rect.y() + (content_rect.height() - total_block_h) / 2
+        
+        # 3. Draw Title
+        painter.setPen(Qt.GlobalColor.black)
         painter.setFont(title_font)
-        painter.drawText(
-            rect.adjusted(0, 5 * scale_factor, 0, 0),
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            "[residual map]",
-        )
-
+        r_title = QRectF(content_rect.x(), y_start, content_rect.width(), h_title)
+        painter.drawText(r_title, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, title_text)
+        
+        # 4. Draw Bar
+        y_bar = y_start + h_title + gap
+        r_bar = QRectF(content_rect.x(), y_bar, content_rect.width(), bar_h)
         bar_pixmap = self.get_colorbar_pixmap()
-        bar_margin_x = rect.width() * 0.12
-        bar_width = rect.width() - 2 * bar_margin_x
-        bar_height = min(
-            max(14 * scale_factor, rect.height() * 0.25), rect.height() * 0.45
-        )
-        bar_x = rect.x() + bar_margin_x
-        bar_y = rect.y() + rect.height() * 0.45
-        target_rect = QRectF(bar_x, bar_y, bar_width, bar_height)
-        painter.drawPixmap(target_rect, bar_pixmap, QRectF(bar_pixmap.rect()))
-
-        label_font = QFont("Arial", int(11 * scale_factor))
-        painter.setFont(label_font)
+        painter.drawPixmap(r_bar, bar_pixmap, QRectF(bar_pixmap.rect()))
+        
+        # 5. Draw Labels
+        y_label = y_bar + bar_h + gap
+        r_label = QRectF(content_rect.x(), y_label, content_rect.width(), h_label)
+        
         min_val = "0"
-        max_norm = (
+        max_val = (
             f"{self.heatmap_norm_value:.3g}"
             if self.heatmap_norm_value and self.heatmap_norm_value > 0
             else "1.0"
         )
-        label_rect = QRectF(
-            bar_x,
-            bar_y + bar_height + 5 * scale_factor,
-            bar_width,
-            18 * scale_factor,
-        )
-        painter.drawText(
-            label_rect,
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-            min_val,
-        )
-        painter.drawText(
-            label_rect,
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            max_norm,
-        )
+        
+        painter.setFont(label_font)
+        painter.drawText(r_label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, min_val)
+        painter.drawText(r_label, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, max_val)
+
         painter.restore()
 
     def get_colorbar_pixmap(self):
