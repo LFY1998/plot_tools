@@ -58,6 +58,8 @@ class DraggableImagePanel(QWidget):
         self.start_pos = QPoint()
         self.current_pos = QPoint()
         self.zoom_rects_cache = {}
+        self.is_ground_truth = False
+        self._colorbar_pixmap = None
 
         self.setMinimumSize(200, 200)
         # self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -413,6 +415,23 @@ class DraggableImagePanel(QWidget):
 
             for dest_rect, is_diff in draw_areas:
                 current_zoom_cache[idx] = dest_rect
+                if is_diff and self.is_ground_truth:
+                    self.render_heatmap_placeholder(painter, dest_rect, scale_factor)
+                    if self.target_arrow_roi_index == idx:
+                        painter.setPen(
+                            QPen(
+                                Qt.GlobalColor.white,
+                                2 * scale_factor,
+                                Qt.PenStyle.DashLine,
+                            )
+                        )
+                        painter.setBrush(Qt.BrushStyle.NoBrush)
+                        painter.drawRect(dest_rect.adjusted(2, 2, -2, -2))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.setPen(QPen(color, 2 * scale_factor))
+                    painter.drawRect(dest_rect)
+                    continue
+
                 img_to_draw = roi_qimg
 
                 # -------------------------
@@ -700,3 +719,70 @@ class DraggableImagePanel(QWidget):
                 norm_w = w / rect.width()
                 norm_h = h / rect.height()
                 self.roi_created.emit(QRectF(norm_x, norm_y, norm_w, norm_h))
+
+    def render_heatmap_placeholder(self, painter, rect, scale_factor):
+        """Render legend placeholder for GT residual maps."""
+        painter.save()
+        painter.fillRect(rect, QColor(15, 15, 15, 230))
+        painter.setPen(Qt.GlobalColor.white)
+        title_font = QFont("Arial", int(14 * scale_factor), QFont.Weight.Bold)
+        painter.setFont(title_font)
+        painter.drawText(
+            rect.adjusted(0, 5 * scale_factor, 0, 0),
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+            "[residual map]",
+        )
+
+        bar_pixmap = self.get_colorbar_pixmap()
+        bar_margin_x = rect.width() * 0.12
+        bar_width = rect.width() - 2 * bar_margin_x
+        bar_height = min(
+            max(14 * scale_factor, rect.height() * 0.25), rect.height() * 0.45
+        )
+        bar_x = rect.x() + bar_margin_x
+        bar_y = rect.y() + rect.height() * 0.45
+        target_rect = QRectF(bar_x, bar_y, bar_width, bar_height)
+        painter.drawPixmap(target_rect, bar_pixmap, QRectF(bar_pixmap.rect()))
+
+        label_font = QFont("Arial", int(11 * scale_factor))
+        painter.setFont(label_font)
+        min_val = "0"
+        max_norm = (
+            f"{self.heatmap_norm_value:.3g}"
+            if self.heatmap_norm_value and self.heatmap_norm_value > 0
+            else "1.0"
+        )
+        label_rect = QRectF(
+            bar_x,
+            bar_y + bar_height + 5 * scale_factor,
+            bar_width,
+            18 * scale_factor,
+        )
+        painter.drawText(
+            label_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            min_val,
+        )
+        painter.drawText(
+            label_rect,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            max_norm,
+        )
+        painter.restore()
+
+    def get_colorbar_pixmap(self):
+        """Prepare a cached Jet colorbar pixmap."""
+        if self._colorbar_pixmap is None:
+            gradient = np.linspace(0, 1, 256, dtype=np.float32)
+            gradient = np.tile(gradient, (10, 1))
+            colorbar = MathUtils.apply_colormap_jet(gradient)
+            colorbar_contig = np.ascontiguousarray(colorbar)
+            qimg = QImage(
+                colorbar_contig.data,
+                colorbar.shape[1],
+                colorbar.shape[0],
+                colorbar.shape[1] * 3,
+                QImage.Format.Format_RGB888,
+            )
+            self._colorbar_pixmap = QPixmap.fromImage(qimg)
+        return self._colorbar_pixmap

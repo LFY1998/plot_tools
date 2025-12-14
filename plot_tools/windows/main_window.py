@@ -508,6 +508,7 @@ class MainWindow(QMainWindow):
                     self.raw_images_cache[cache_key] = data
                 arr = self.raw_images_cache[cache_key]
                 panel = DraggableImagePanel(len(self.widgets))
+                panel.is_ground_truth = list_widget_ref is self.widget_gt
                 panel.roi_created.connect(self.on_canvas_roi_created)
                 panel.swap_trigger.connect(self.swap_widgets)
                 panel.arrow_drawn.connect(self.on_arrow_drawn)
