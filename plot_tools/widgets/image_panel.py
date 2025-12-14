@@ -298,10 +298,23 @@ class DraggableImagePanel(QWidget):
 
         # 2. Plan Layout Areas
 
+        # Define Gaps & Sizing
+        # gap_w: Space between left and right bottom cells
+        # gap_h: Space between main image and bottom cells
+        gap_w = 10 * scale_factor
+        gap_h = 10 * scale_factor
+
+        # Bottom Cell Dimensions (Split mode)
+        # Width: (Total Width - Gap) / 2
+        # Height: (Half Main Image Height) - gap_h
+        # Note: We subtract gap_h from height to keep total height aligned with "1.5x" logic while adding top gap.
+        cell_w_split = (draw_w - gap_w) / 2
+        cell_h_split = (main_img_h / 2) - gap_h
+
         # A. Zoom Views
         for idx, r_info in enumerate(valid_rois):
             if self.view_mode == "Corner":
-                # Corner Insets
+                # Corner Insets (Overlay) - No extra gaps needed
                 inset_pos, inset_size = self.get_zoom_rect(
                     int(draw_w), int(main_img_h), r_info
                 )
@@ -315,47 +328,62 @@ class DraggableImagePanel(QWidget):
 
             elif self.view_mode == "Bottom":
                 # Bottom Row 1 (Zooms)
-                cell_w = draw_w / 2
-                cell_h = main_img_h / 2
-                bx = x_offset + (idx % 2) * cell_w
-                by = y_offset + main_img_h
-                r = QRectF(bx, by, cell_w, cell_h)
+                by = y_offset + main_img_h + gap_h
+                if idx == 0:
+                    bx = x_offset  # Stick Left
+                else:
+                    bx = x_offset + draw_w - cell_w_split  # Stick Right
+
+                r = QRectF(bx, by, cell_w_split, cell_h_split)
                 layout_items.append({"rect": r, "roi_idx": idx, "type": "bottom_zoom"})
 
         # B. Diff Views
         if self.show_heatmap:
             if len(valid_rois) == 1:
-                # 1 ROI: Only show in Bottom mode (per requirement: Corner mode 1 ROI -> No Diff)
+                # 1 ROI: Only show in Bottom mode
                 if self.view_mode == "Bottom":
-                    cell_w = draw_w / 2
-                    cell_h = main_img_h / 2
-                    # Position: Row 1 Right
-                    r = QRectF(x_offset + cell_w, y_offset + main_img_h, cell_w, cell_h)
+                    # Row 1, Right Slot
+                    by = y_offset + main_img_h + gap_h
+                    bx = x_offset + draw_w - cell_w_split  # Stick Right
+                    r = QRectF(bx, by, cell_w_split, cell_h_split)
                     layout_items.append(
                         {"rect": r, "roi_idx": 0, "type": "bottom_diff"}
                     )
 
             elif len(valid_rois) == 2:
                 # 2 ROIs: Show in both modes
-                cell_w = draw_w / 2
-                cell_h = main_img_h / 2
 
                 # Base Y Calculation
-                base_y = y_offset + main_img_h
-                if self.view_mode == "Bottom":
-                    base_y += cell_h  # Move to 2nd row
+                # Corner: Row 1 (Index 0)
+                # Bottom: Row 2 (Index 1) -> y + main_h + gap + cell_h + gap
+                # Wait, if we shrink cell_h, we should add gap again for 2nd row?
+                # Let's align row 2:
+                # Row 1 Top: Y + H + gap
+                # Row 1 Bottom: Y + H + gap + cell_h
+                # Row 2 Top: Row 1 Bottom + gap = Y + H + 2*gap + cell_h
+
+                if self.view_mode == "Corner":
+                    base_y = y_offset + main_img_h + gap_h
+                else:
+                    # Bottom Mode
+                    base_y = y_offset + main_img_h + gap_h + cell_h_split + gap_h
 
                 if self.is_ground_truth:
-                    # GT Merge: Combined area
-                    r = QRectF(x_offset, base_y, draw_w, cell_h)
+                    # GT Merge: Combined area, Full Width
+                    # Height matches split height for consistency
+                    r = QRectF(x_offset, base_y, draw_w, cell_h_split)
                     layout_items.append(
                         {"rect": r, "roi_idx": -1, "type": "bottom_diff_merged"}
                     )
                 else:
                     # Normal Split
                     for idx in range(2):
-                        bx = x_offset + idx * cell_w
-                        r = QRectF(bx, base_y, cell_w, cell_h)
+                        if idx == 0:
+                            bx = x_offset
+                        else:
+                            bx = x_offset + draw_w - cell_w_split
+
+                        r = QRectF(bx, base_y, cell_w_split, cell_h_split)
                         layout_items.append(
                             {"rect": r, "roi_idx": idx, "type": "bottom_diff"}
                         )
@@ -388,23 +416,42 @@ class DraggableImagePanel(QWidget):
                 return source[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw]
 
         for item in layout_items:
-            rect = item["rect"]
+            # Outer rect (Border position)
+            border_rect = item["rect"]
             roi_idx = item["roi_idx"]
             itype = item["type"]
 
             # Update cache for interaction if it's a zoom view
             if "zoom" in itype and roi_idx >= 0:
-                current_zoom_cache[roi_idx] = rect
+                current_zoom_cache[roi_idx] = border_rect
 
-            # Visual Style: Corner Zoom (Overlay) vs Bottom/Diff (External Cell)
+            # Determine Visual Style & Inner Image Rect
             if itype == "corner_zoom":
-                visual_rect = rect
-                draw_border_style = "solid"  # Standard overlay look
+                # Corner Zoom: Overlay style, image fills rect, solid border
+                image_rect = border_rect
+                draw_border_style = "solid"
+                border_width = 2 * scale_factor
+                border_col = (
+                    self.roi_items[roi_idx].color
+                    if roi_idx >= 0
+                    else Qt.GlobalColor.black
+                )
+
             else:
-                # Bottom/Diff: Apply shrinkage and dashed border
-                pad = 5 * scale_factor
-                visual_rect = rect.adjusted(pad, pad, -pad, -pad)
+                # Bottom/Diff: Separate cell style, dashed border, padding for image
                 draw_border_style = "dashed"
+                border_width = 2 * scale_factor  # Thicker border as requested
+
+                # Color logic
+                if roi_idx >= 0:
+                    border_col = self.roi_items[roi_idx].color
+                else:
+                    # Merged or Fallback
+                    border_col = Qt.GlobalColor.gray
+
+                # Shrink image inside the border "大一圈" -> Padding
+                pad = 3 * scale_factor
+                image_rect = border_rect.adjusted(pad, pad, -pad, -pad)
 
             # Draw Border & Background
             painter.setBrush(
@@ -412,29 +459,27 @@ class DraggableImagePanel(QWidget):
             )
 
             if draw_border_style == "dashed":
-                pen = QPen(Qt.GlobalColor.gray, 1 * scale_factor, Qt.PenStyle.DashLine)
+                pen = QPen(border_col, border_width, Qt.PenStyle.DashLine)
                 painter.setPen(pen)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(visual_rect)
+                painter.drawRect(border_rect)  # Draw border on outer rect
             else:
                 # Corner zoom solid border
-                if roi_idx >= 0:
-                    c = self.roi_items[roi_idx].color
-                    painter.setPen(QPen(c, 2 * scale_factor))
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRect(visual_rect)
+                painter.setPen(QPen(border_col, border_width))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(border_rect)
 
-            # Draw Content
+            # Draw Content (in image_rect)
             if itype == "bottom_diff_merged":
                 # Merged GT Placeholder
                 self.render_heatmap_placeholder(
-                    painter, visual_rect, scale_factor, is_transparent
+                    painter, image_rect, scale_factor, is_transparent
                 )
 
             elif "diff" in itype and self.is_ground_truth:
-                # Single GT Placeholder (should not happen with current logic for 2 ROIs, but handling for 1 ROI safety)
+                # Single GT Placeholder
                 self.render_heatmap_placeholder(
-                    painter, visual_rect, scale_factor, is_transparent
+                    painter, image_rect, scale_factor, is_transparent
                 )
 
             else:
@@ -528,10 +573,10 @@ class DraggableImagePanel(QWidget):
 
                 if img_to_draw:
                     painter.drawPixmap(
-                        int(visual_rect.x()),
-                        int(visual_rect.y()),
+                        int(image_rect.x()),
+                        int(image_rect.y()),
                         QPixmap.fromImage(img_to_draw).scaled(
-                            visual_rect.size().toSize(),
+                            image_rect.size().toSize(),
                             Qt.AspectRatioMode.IgnoreAspectRatio,
                             Qt.TransformationMode.SmoothTransformation,
                         ),
@@ -545,7 +590,7 @@ class DraggableImagePanel(QWidget):
                 ):
                     self.draw_arrow(
                         painter,
-                        visual_rect,
+                        image_rect,
                         self.roi_items[roi_idx].arrow_start,
                         self.roi_items[roi_idx].arrow_end,
                         self.roi_items[roi_idx].arrow_color,
@@ -560,7 +605,7 @@ class DraggableImagePanel(QWidget):
                         )
                     )
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRect(visual_rect.adjusted(2, 2, -2, -2))
+                    painter.drawRect(image_rect.adjusted(2, 2, -2, -2))
 
         self.zoom_rects_cache = current_zoom_cache
 
@@ -761,11 +806,9 @@ class DraggableImagePanel(QWidget):
         else:
             painter.fillRect(rect, Qt.GlobalColor.transparent)
 
-        # 2. Border (Already drawn by caller loop, but drawing here again ensures it matches style if called independently)
-        # Actually caller draws border for consistency. We just need to ensure background.
-        # But wait, caller draws border around 'visual_rect'. We are receiving 'visual_rect' here.
-        # Let's trust caller for border or redraw it here to be safe?
-        # The caller draws dashed border. We should fill background inside.
+        # 2. Border
+        # Note: Border is drawn by the caller (render_content) to match styles.
+        # But we ensure internal content doesn't overlap.
 
         # 3. Layout Calculation
         # Margins inside the box
