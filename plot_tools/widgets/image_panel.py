@@ -71,22 +71,29 @@ class DraggableImagePanel(QWidget):
 
     # --- Sizing Helpers ---
     def get_extra_rows(self):
-        if self.view_mode != "Bottom":
-            return 0
+        """Calculate how many extra rows are needed below the main image."""
         valid_rois = self.roi_items[:2]
-        needed_slots = 0
-        if len(valid_rois) > 0:
-            if self.show_heatmap:
-                needed_slots = len(valid_rois) * 2
-            else:
-                needed_slots = len(valid_rois)
+        if not valid_rois:
+            return 0
 
-        extra_rows = 0
-        if needed_slots > 0:
-            extra_rows = 1
-        if needed_slots > 2:
-            extra_rows = 2
-        return extra_rows
+        # Corner Mode Logic (Including Hybrid)
+        if self.view_mode == "Corner":
+            # Hybrid Mode: Only trigger if Heatmap is ON and exactly 2 ROIs
+            if self.show_heatmap and len(valid_rois) == 2:
+                return 1  # One row for the Diffs
+            return 0  # Otherwise standard Corner mode (no extra rows)
+
+        # Bottom Mode Logic
+        if self.view_mode == "Bottom":
+            if self.show_heatmap:
+                # 1 ROI: 1 row (Zoom Left, Diff Right)
+                # 2 ROIs: 2 rows (Row 1 Zooms, Row 2 Diffs)
+                return 2 if len(valid_rois) == 2 else 1
+            else:
+                # 1 or 2 ROIs: 1 row (Zooms)
+                return 1
+
+        return 0
 
     def get_virtual_aspect(self):
         if self.display_data is None:
@@ -96,6 +103,7 @@ class DraggableImagePanel(QWidget):
             return 1.0
 
         extra_rows = self.get_extra_rows()
+        # Assume extra rows are roughly half the height of main image each (Bottom mode convention)
         total_h_ratio = 1.0 + (extra_rows * 0.5)
         return w / (h * total_h_ratio)
 
@@ -107,25 +115,15 @@ class DraggableImagePanel(QWidget):
         target_h = base_w / aspect
         return QSize(int(base_w), int(target_h + 30))
 
-    # 将这两个方法添加到 DraggableImagePanel 类中（例如放在 sizeHint 方法下面）
-
     def hasHeightForWidth(self):
-        # 告诉布局管理器：这个控件的高度依赖于宽度
         return True
 
     def heightForWidth(self, width):
-        # 根据当前给定的宽度 width，动态计算高度
         aspect = self.get_virtual_aspect()
         if aspect <= 0:
             aspect = 1.0
-
-        # 计算图片部分所需的高度
         image_h = width / aspect
-
-        # 加上额外的文字区域高度（与 render_content 逻辑保持一致）
-        # 如果文字显示在内部(show_label_inside)，则不需要额外高度，否则预留 30 像素
         top_margin = 30 if not self.show_label_inside else 0
-
         return int(image_h + top_margin)
 
     # --- Setters ---
@@ -222,15 +220,11 @@ class DraggableImagePanel(QWidget):
                 self.swap_trigger.emit(source_idx, self.index)
             event.accept()
 
-    # --- Core Rendering (核心绘制逻辑: 修复1/2) ---
+    # --- Core Rendering ---
     def render_content(
         self, painter, target_rect, scale_factor=1.0, is_transparent=False
     ):
-        """
-        :param scale_factor: 用于高分屏保存时，放大字体、线宽等。
-        :param is_transparent: 如果为 True，则不填充背景色（实现透明底）。
-        """
-        # 只有当不是透明模式时，才填充白色背景
+        # 1. Background
         if not is_transparent:
             painter.fillRect(target_rect, Qt.GlobalColor.white)
 
@@ -256,7 +250,7 @@ class DraggableImagePanel(QWidget):
         top_margin = 30 * scale_factor if not self.show_label_inside else 0
         virtual_aspect = self.get_virtual_aspect()
 
-        # 计算可用绘图区域
+        # Layout Main Image
         avail_w = target_rect.width()
         avail_h = target_rect.height() - top_margin
 
@@ -267,7 +261,6 @@ class DraggableImagePanel(QWidget):
             draw_w = avail_w
             draw_h = draw_w / virtual_aspect
 
-        # 居中显示
         x_offset = target_rect.x() + (avail_w - draw_w) / 2
         y_offset = target_rect.y() + top_margin + (avail_h - draw_h) / 2
 
@@ -276,7 +269,7 @@ class DraggableImagePanel(QWidget):
 
         self.image_display_rect = QRectF(x_offset, y_offset, draw_w, main_img_h)
 
-        # 1. 绘制主图
+        # Draw Main Image
         scaled_main_pix = QPixmap.fromImage(qimg_main).scaled(
             QSize(int(draw_w), int(main_img_h)),
             Qt.AspectRatioMode.IgnoreAspectRatio,
@@ -284,20 +277,104 @@ class DraggableImagePanel(QWidget):
         )
         painter.drawPixmap(int(x_offset), int(y_offset), scaled_main_pix)
 
+        # --- ROI & Sub-view Layout Logic ---
+        valid_rois = self.roi_items[:2]
+        layout_items = (
+            []
+        )  # List of dicts with keys: rect, is_diff, roi_idx, type ('corner', 'bottom_zoom', 'bottom_diff')
+
+        # 1. Main Image ROI Rects (Overlay)
+        for idx, r_info in enumerate(valid_rois):
+            r_norm = r_info.rect_norm
+            rx = x_offset + r_norm.x() * draw_w
+            ry = y_offset + r_norm.y() * main_img_h
+            rw = r_norm.width() * draw_w
+            rh = r_norm.height() * main_img_h
+
+            pen_box = QPen(r_info.color, 2 * scale_factor)
+            painter.setPen(pen_box)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(QRectF(rx, ry, rw, rh))
+
+        # 2. Plan Layout Areas
+
+        # A. Zoom Views
+        for idx, r_info in enumerate(valid_rois):
+            if self.view_mode == "Corner":
+                # Corner Insets
+                inset_pos, inset_size = self.get_zoom_rect(
+                    int(draw_w), int(main_img_h), r_info
+                )
+                r = QRectF(
+                    x_offset + inset_pos.x(),
+                    y_offset + inset_pos.y(),
+                    inset_size.width(),
+                    inset_size.height(),
+                )
+                layout_items.append({"rect": r, "roi_idx": idx, "type": "corner_zoom"})
+
+            elif self.view_mode == "Bottom":
+                # Bottom Row 1 (Zooms)
+                cell_w = draw_w / 2
+                cell_h = main_img_h / 2
+                bx = x_offset + (idx % 2) * cell_w
+                by = y_offset + main_img_h
+                r = QRectF(bx, by, cell_w, cell_h)
+                layout_items.append({"rect": r, "roi_idx": idx, "type": "bottom_zoom"})
+
+        # B. Diff Views
+        if self.show_heatmap:
+            if len(valid_rois) == 1:
+                # 1 ROI: Only show in Bottom mode (per requirement: Corner mode 1 ROI -> No Diff)
+                if self.view_mode == "Bottom":
+                    cell_w = draw_w / 2
+                    cell_h = main_img_h / 2
+                    # Position: Row 1 Right
+                    r = QRectF(x_offset + cell_w, y_offset + main_img_h, cell_w, cell_h)
+                    layout_items.append(
+                        {"rect": r, "roi_idx": 0, "type": "bottom_diff"}
+                    )
+
+            elif len(valid_rois) == 2:
+                # 2 ROIs: Show in both modes
+                cell_w = draw_w / 2
+                cell_h = main_img_h / 2
+
+                # Base Y Calculation
+                base_y = y_offset + main_img_h
+                if self.view_mode == "Bottom":
+                    base_y += cell_h  # Move to 2nd row
+
+                if self.is_ground_truth:
+                    # GT Merge: Combined area
+                    r = QRectF(x_offset, base_y, draw_w, cell_h)
+                    layout_items.append(
+                        {"rect": r, "roi_idx": -1, "type": "bottom_diff_merged"}
+                    )
+                else:
+                    # Normal Split
+                    for idx in range(2):
+                        bx = x_offset + idx * cell_w
+                        r = QRectF(bx, base_y, cell_w, cell_h)
+                        layout_items.append(
+                            {"rect": r, "roi_idx": idx, "type": "bottom_diff"}
+                        )
+
+        # 3. Draw Layout Items
         if not hasattr(self, "zoom_rects_cache"):
             self.zoom_rects_cache = {}
         current_zoom_cache = {}
 
-        # 2. 绘制 ROI
-        valid_rois = (
-            self.roi_items[:2] if self.view_mode == "Bottom" else self.roi_items
-        )
-
-        def get_roi_slice(arr, r_norm):
-            if arr is None:
+        def get_roi_slice_helper(roi_idx, is_diff):
+            # Helper to get image slice
+            if roi_idx < 0 or roi_idx >= len(self.roi_items):
                 return None
-            # 确保 arr 至少是 2D
-            if arr.ndim < 2:
+            r_info = self.roi_items[roi_idx]
+            r_norm = r_info.rect_norm
+
+            source = self.raw_data if is_diff else self.display_data
+
+            if source is None or source.ndim < 2:
                 return None
 
             raw_rx, raw_ry = int(r_norm.x() * w), int(r_norm.y() * h)
@@ -305,141 +382,91 @@ class DraggableImagePanel(QWidget):
             if raw_rw <= 0 or raw_rh <= 0:
                 return None
 
-            # 安全切片
-            if arr.ndim == 3:
-                return arr[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw, :]
+            if source.ndim == 3:
+                return source[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw, :]
             else:
-                return arr[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw]
+                return source[raw_ry : raw_ry + raw_rh, raw_rx : raw_rx + raw_rw]
 
-        for idx, r_info in enumerate(self.roi_items):
-            if self.view_mode == "Bottom" and idx >= 2:
-                continue
+        for item in layout_items:
+            rect = item["rect"]
+            roi_idx = item["roi_idx"]
+            itype = item["type"]
 
-            r_norm = r_info.rect_norm
-            color = r_info.color
+            # Update cache for interaction if it's a zoom view
+            if "zoom" in itype and roi_idx >= 0:
+                current_zoom_cache[roi_idx] = rect
 
-            # 主图上方框
-            pen_box = QPen(color, 2 * scale_factor)
-            painter.setPen(pen_box)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            rx = x_offset + r_norm.x() * draw_w
-            ry = y_offset + r_norm.y() * main_img_h
-            rw = r_norm.width() * draw_w
-            rh = r_norm.height() * main_img_h
-            painter.drawRect(QRectF(rx, ry, rw, rh))
-
-            # 准备 Zoom 内容
-            roi_slice = get_roi_slice(self.display_data, r_norm)
-            if roi_slice is None:
-                continue
-
-            roi_contig = np.ascontiguousarray(roi_slice)
-            if roi_slice.ndim == 3:
-                roi_qimg = QImage(
-                    roi_contig.data,
-                    roi_slice.shape[1],
-                    roi_slice.shape[0],
-                    3 * roi_slice.shape[1],
-                    QImage.Format.Format_RGB888,
-                )
+            # Visual Style: Corner Zoom (Overlay) vs Bottom/Diff (External Cell)
+            if itype == "corner_zoom":
+                visual_rect = rect
+                draw_border_style = "solid"  # Standard overlay look
             else:
-                roi_qimg = QImage(
-                    roi_contig.data,
-                    roi_slice.shape[1],
-                    roi_slice.shape[0],
-                    roi_slice.shape[1],
-                    QImage.Format.Format_Grayscale8,
-                )
+                # Bottom/Diff: Apply shrinkage and dashed border
+                pad = 5 * scale_factor
+                visual_rect = rect.adjusted(pad, pad, -pad, -pad)
+                draw_border_style = "dashed"
 
-            draw_areas = []
+            # Draw Border & Background
+            painter.setBrush(
+                QColor(0, 0, 0) if itype != "corner_zoom" else Qt.BrushStyle.NoBrush
+            )
 
-            if self.view_mode == "Corner":
-                inset_pos, inset_size = self.get_zoom_rect(
-                    int(draw_w), int(main_img_h), r_info
-                )
-                dest_rect = QRectF(
-                    x_offset + inset_pos.x(),
-                    y_offset + inset_pos.y(),
-                    inset_size.width(),
-                    inset_size.height(),
-                )
-                draw_areas.append((dest_rect, False))
-
-            elif self.view_mode == "Bottom":
-                cell_w = draw_w / 2
-                cell_h = main_img_h / 2
-                base_y = y_offset + main_img_h
-
-                if self.show_heatmap:
-                    if len(valid_rois) == 1:
-                        draw_areas.append(
-                            (QRectF(x_offset, base_y, cell_w, cell_h), False)
-                        )
-                        draw_areas.append(
-                            (QRectF(x_offset + cell_w, base_y, cell_w, cell_h), True)
-                        )
-                    else:
-                        # 2个ROI的情况：第一行放 Zoom，第二行放 Diff
-                        col_idx = idx % 2
-                        bx = x_offset + col_idx * cell_w
-                        
-                        # 1. 第一行：显示正常的 ROI Zoom
-                        draw_areas.append((QRectF(bx, base_y, cell_w, cell_h), False))
-                        
-                        # 2. 第二行：显示 Heatmap 或 GT 图例
-                        if self.is_ground_truth:
-                            # 如果是 GT 且有 2 个 ROI，我们合并第二行
-                            # 仅在处理第一个 ROI (idx=0) 时添加这个合并区域
-                            if idx == 0:
-                                merged_rect = QRectF(x_offset, base_y + cell_h, draw_w, cell_h)
-                                draw_areas.append((merged_rect, True))
-                            # idx == 1 时不添加 Diff 区域，避免重复或覆盖
-                        else:
-                            # 非 GT，正常显示各自的 Diff
-                            by_diff = base_y + cell_h
-                            draw_areas.append((QRectF(bx, by_diff, cell_w, cell_h), True))
-                else:
-                    col_idx = idx % 2
-                    row_idx = idx // 2
-                    bx = x_offset + col_idx * cell_w
-                    by = base_y + row_idx * cell_h
-                    draw_areas.append((QRectF(bx, by, cell_w, cell_h), False))
-
-            for dest_rect, is_diff in draw_areas:
-                # 只有非 Diff (即 Zoom 图) 才更新缓存，用于箭头交互
-                if not is_diff:
-                    current_zoom_cache[idx] = dest_rect
-                
-                if is_diff and self.is_ground_truth:
-                    self.render_heatmap_placeholder(painter, dest_rect, scale_factor, is_transparent)
-                    if self.target_arrow_roi_index == idx:
-                        painter.setPen(
-                            QPen(
-                                Qt.GlobalColor.white,
-                                2 * scale_factor,
-                                Qt.PenStyle.DashLine,
-                            )
-                        )
-                        painter.setBrush(Qt.BrushStyle.NoBrush)
-                        painter.drawRect(dest_rect.adjusted(2, 2, -2, -2))
-                    
-                    # 绘制边框 (如果是合并区域，这里会画一个大边框)
+            if draw_border_style == "dashed":
+                pen = QPen(Qt.GlobalColor.gray, 1 * scale_factor, Qt.PenStyle.DashLine)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(visual_rect)
+            else:
+                # Corner zoom solid border
+                if roi_idx >= 0:
+                    c = self.roi_items[roi_idx].color
+                    painter.setPen(QPen(c, 2 * scale_factor))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    # 对于 GT 合并区域，可能不需要彩色边框，或者用黑色边框
-                    # 这里保持逻辑简单，如果是合并区域(idx=0)，用 idx=0 的颜色
-                    painter.setPen(QPen(Qt.GlobalColor.black, 1 * scale_factor))
-                    painter.drawRect(dest_rect)
+                    painter.drawRect(visual_rect)
+
+            # Draw Content
+            if itype == "bottom_diff_merged":
+                # Merged GT Placeholder
+                self.render_heatmap_placeholder(
+                    painter, visual_rect, scale_factor, is_transparent
+                )
+
+            elif "diff" in itype and self.is_ground_truth:
+                # Single GT Placeholder (should not happen with current logic for 2 ROIs, but handling for 1 ROI safety)
+                self.render_heatmap_placeholder(
+                    painter, visual_rect, scale_factor, is_transparent
+                )
+
+            else:
+                # Image Content (Zoom or Diff Heatmap)
+                is_diff = "diff" in itype
+
+                # Get Slice
+                roi_slice = get_roi_slice_helper(
+                    roi_idx, is_diff=False
+                )  # Get display/raw slice base
+                if roi_slice is None:
                     continue
 
-                img_to_draw = roi_qimg
+                img_to_draw = None
 
                 if is_diff:
-                    raw_slice = get_roi_slice(self.raw_data, r_norm)
-                    gt_slice = (
-                        get_roi_slice(self.gt_data, r_norm)
-                        if self.gt_data is not None
-                        else None
-                    )
+                    # Calc Diff
+                    r_norm = self.roi_items[roi_idx].rect_norm
+                    raw_slice = get_roi_slice_helper(
+                        roi_idx, is_diff=True
+                    )  # use raw data
+
+                    # Need GT slice
+                    gt_slice = None
+                    if self.gt_data is not None:
+                        # Manual slicing for GT
+                        grx, gry = int(r_norm.x() * w), int(r_norm.y() * h)
+                        grw, grh = int(r_norm.width() * w), int(r_norm.height() * h)
+                        if self.gt_data.ndim == 3:
+                            gt_slice = self.gt_data[gry : gry + grh, grx : grx + grw, :]
+                        else:
+                            gt_slice = self.gt_data[gry : gry + grh, grx : grx + grw]
 
                     if (
                         raw_slice is not None
@@ -447,88 +474,97 @@ class DraggableImagePanel(QWidget):
                         and raw_slice.shape == gt_slice.shape
                     ):
                         try:
-                            # 1. 强制转换为 float32 防止 uint8 溢出
                             r_f = raw_slice.astype(np.float32)
                             g_f = gt_slice.astype(np.float32)
-
-                            # 2. 如果是RGB，转灰度/均值，保持差值逻辑与基准一致
                             if r_f.ndim == 3:
                                 r_f = np.mean(r_f, axis=2)
+                            if g_f.ndim == 3:
                                 g_f = np.mean(g_f, axis=2)
-
-                            # 3. 计算绝对差值
                             diff = np.abs(r_f - g_f)
 
-                            # 4. 归一化逻辑：优先使用baseline的最大残差作为全局标准
-                            if (
-                                self.heatmap_norm_value is not None
-                                and self.heatmap_norm_value > 0
-                            ):
-                                diff_norm = np.clip(
-                                    diff / self.heatmap_norm_value, 0, 1
+                            norm_val = (
+                                self.heatmap_norm_value
+                                if (
+                                    self.heatmap_norm_value
+                                    and self.heatmap_norm_value > 0
                                 )
-                            else:
-                                max_val = np.max(diff)
-                                if max_val < 1e-6:
-                                    diff_norm = diff
-                                else:
-                                    diff_norm = diff / max_val
+                                else np.max(diff)
+                            )
+                            if norm_val < 1e-6:
+                                norm_val = 1.0
+                            diff_norm = np.clip(diff / norm_val, 0, 1)
 
                             diff_rgb = MathUtils.apply_colormap_jet(diff_norm)
                             h_d, w_d = diff_rgb.shape[:2]
-                            diff_contig = np.ascontiguousarray(diff_rgb)
+                            d_contig = np.ascontiguousarray(diff_rgb)
                             img_to_draw = QImage(
-                                diff_contig.data,
+                                d_contig.data,
                                 w_d,
                                 h_d,
                                 3 * w_d,
                                 QImage.Format.Format_RGB888,
                             )
-                        except Exception as e:
-                            print(f"Diff Calc Error: {e}")
-
-                painter.setBrush(QColor(0, 0, 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawRect(dest_rect)
-
-                painter.drawPixmap(
-                    int(dest_rect.x()),
-                    int(dest_rect.y()),
-                    QPixmap.fromImage(img_to_draw).scaled(
-                        dest_rect.size().toSize(),
-                        Qt.AspectRatioMode.IgnoreAspectRatio,
-                        Qt.TransformationMode.SmoothTransformation,
-                    ),
-                )
-
-                if self.target_arrow_roi_index == idx:
-                    painter.setPen(
-                        QPen(
-                            Qt.GlobalColor.white,
-                            2 * scale_factor,
-                            Qt.PenStyle.DashLine,
+                        except Exception:
+                            pass
+                else:
+                    # Zoom
+                    roi_contig = np.ascontiguousarray(roi_slice)
+                    if roi_slice.ndim == 3:
+                        img_to_draw = QImage(
+                            roi_contig.data,
+                            roi_slice.shape[1],
+                            roi_slice.shape[0],
+                            3 * roi_slice.shape[1],
+                            QImage.Format.Format_RGB888,
                         )
+                    else:
+                        img_to_draw = QImage(
+                            roi_contig.data,
+                            roi_slice.shape[1],
+                            roi_slice.shape[0],
+                            roi_slice.shape[1],
+                            QImage.Format.Format_Grayscale8,
+                        )
+
+                if img_to_draw:
+                    painter.drawPixmap(
+                        int(visual_rect.x()),
+                        int(visual_rect.y()),
+                        QPixmap.fromImage(img_to_draw).scaled(
+                            visual_rect.size().toSize(),
+                            Qt.AspectRatioMode.IgnoreAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        ),
                     )
-                    painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRect(dest_rect.adjusted(2, 2, -2, -2))
 
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(color, 2 * scale_factor))
-                painter.drawRect(dest_rect)
-
-                if r_info.arrow_start is not None and r_info.arrow_end is not None:
+                # Draw Arrow on top if needed
+                if (
+                    roi_idx >= 0
+                    and self.roi_items[roi_idx].arrow_start
+                    and self.roi_items[roi_idx].arrow_end
+                ):
                     self.draw_arrow(
                         painter,
-                        dest_rect,
-                        r_info.arrow_start,
-                        r_info.arrow_end,
-                        r_info.arrow_color,
+                        visual_rect,
+                        self.roi_items[roi_idx].arrow_start,
+                        self.roi_items[roi_idx].arrow_end,
+                        self.roi_items[roi_idx].arrow_color,
                         scale_factor,
                     )
 
+                # Draw selection box if arrow editing
+                if self.target_arrow_roi_index == roi_idx:
+                    painter.setPen(
+                        QPen(
+                            Qt.GlobalColor.white, 2 * scale_factor, Qt.PenStyle.DashLine
+                        )
+                    )
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRect(visual_rect.adjusted(2, 2, -2, -2))
+
         self.zoom_rects_cache = current_zoom_cache
 
-        # 3. 文字标签 (修复1: 字体大小一致性)
+        # 4. Label
         painter.setPen(self.label_color)
         base_font_size = 12
         font = QFont("Arial", int(base_font_size * scale_factor), QFont.Weight.Bold)
@@ -552,10 +588,9 @@ class DraggableImagePanel(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        # 屏幕绘制：scale_factor = 1.0
         self.render_content(painter, QRectF(self.rect()), scale_factor=1.0)
 
-        # 交互绘制 (ROI, Arrow) 仅在屏幕显示
+        # Interactive overlay
         if self.is_drawing_roi and self.can_draw_roi:
             pen = QPen(Qt.GlobalColor.yellow, 2, Qt.PenStyle.DashLine)
             painter.setPen(pen)
@@ -725,11 +760,12 @@ class DraggableImagePanel(QWidget):
             painter.fillRect(rect, Qt.GlobalColor.white)
         else:
             painter.fillRect(rect, Qt.GlobalColor.transparent)
-        
-        # 2. Border
-        painter.setPen(QPen(Qt.GlobalColor.black, 1 * scale_factor))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(rect)
+
+        # 2. Border (Already drawn by caller loop, but drawing here again ensures it matches style if called independently)
+        # Actually caller draws border for consistency. We just need to ensure background.
+        # But wait, caller draws border around 'visual_rect'. We are receiving 'visual_rect' here.
+        # Let's trust caller for border or redraw it here to be safe?
+        # The caller draws dashed border. We should fill background inside.
 
         # 3. Layout Calculation
         # Margins inside the box
@@ -737,85 +773,95 @@ class DraggableImagePanel(QWidget):
         margin_y = rect.height() * 0.05
         content_rect = rect.adjusted(margin_x, margin_y, -margin_x, -margin_y)
 
-        # Safety check for very small rects
-        if content_rect.height() < 10 * scale_factor or content_rect.width() < 10 * scale_factor:
+        if (
+            content_rect.height() < 10 * scale_factor
+            or content_rect.width() < 10 * scale_factor
+        ):
             painter.restore()
             return
 
         # Fonts with dynamic sizing
-        # Increase gap as requested
-        gap = 5 * scale_factor # Increased from 2
+        gap = 5 * scale_factor
 
-        # Initial size estimation based on height
         max_h = content_rect.height()
-        # [Fix 2] Also consider width for font sizing
-        # Base estimate: height based
         base_title_h = min(14 * scale_factor, max_h * 0.25)
         base_label_h = min(12 * scale_factor, max_h * 0.2)
-        
-        # Function to find fitting font size
+
         def get_fitting_font(text, base_size, is_bold=False):
             size = int(base_size)
             while size > 4:
-                font = QFont("Arial", size, QFont.Weight.Bold if is_bold else QFont.Weight.Normal)
+                font = QFont(
+                    "Arial", size, QFont.Weight.Bold if is_bold else QFont.Weight.Normal
+                )
                 fm = QFontMetrics(font)
                 w = fm.horizontalAdvance(text)
-                # Ensure text width fits within content width
                 if w < content_rect.width():
                     return font, size, fm.height()
                 size -= 1
-            return QFont("Arial", 4, QFont.Weight.Bold if is_bold else QFont.Weight.Normal), 4, QFontMetrics(QFont("Arial", 4)).height()
+            return (
+                QFont(
+                    "Arial", 4, QFont.Weight.Bold if is_bold else QFont.Weight.Normal
+                ),
+                4,
+                QFontMetrics(QFont("Arial", 4)).height(),
+            )
 
         title_text = "residual map"
-        title_font, title_size, h_title = get_fitting_font(title_text, base_title_h, is_bold=True)
-        
-        # For labels, we check "0" and "1.0" (or max val) together roughly
-        # usually numbers are shorter, but we check just in case
-        max_val_str = f"{self.heatmap_norm_value:.3g}" if self.heatmap_norm_value else "1.0"
-        # Check combined width of "0" and max_val_str with some spacing, though they are on left/right
-        # Just check max_val_str against half width to be safe
-        label_font, label_size, h_label = get_fitting_font(max_val_str, base_label_h, is_bold=False)
-        
+        title_font, title_size, h_title = get_fitting_font(
+            title_text, base_title_h, is_bold=True
+        )
+
+        max_val_str = (
+            f"{self.heatmap_norm_value:.3g}" if self.heatmap_norm_value else "1.0"
+        )
+        label_font, label_size, h_label = get_fitting_font(
+            max_val_str, base_label_h, is_bold=False
+        )
+
         # Determine Bar Height
         needed_fixed = h_title + h_label + 2 * gap
         available_bar = content_rect.height() - needed_fixed
-        
-        # If space is too tight
+
         if available_bar < 5 * scale_factor:
             available_bar = 5 * scale_factor
-            
+
+        # Updated bar height logic
         bar_h = min(available_bar, max(15 * scale_factor, rect.height() * 0.15))
-        
-        # Calculate vertical start to center the block
+
         total_block_h = h_title + gap + bar_h + gap + h_label
         y_start = content_rect.y() + (content_rect.height() - total_block_h) / 2
-        
-        # 3. Draw Title
+
+        # Draw Title
         painter.setPen(Qt.GlobalColor.black)
         painter.setFont(title_font)
         r_title = QRectF(content_rect.x(), y_start, content_rect.width(), h_title)
-        painter.drawText(r_title, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, title_text)
-        
-        # 4. Draw Bar
+        painter.drawText(
+            r_title,
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter,
+            title_text,
+        )
+
+        # Draw Bar
         y_bar = y_start + h_title + gap
         r_bar = QRectF(content_rect.x(), y_bar, content_rect.width(), bar_h)
         bar_pixmap = self.get_colorbar_pixmap()
         painter.drawPixmap(r_bar, bar_pixmap, QRectF(bar_pixmap.rect()))
-        
-        # 5. Draw Labels
+
+        # Draw Labels
         y_label = y_bar + bar_h + gap
         r_label = QRectF(content_rect.x(), y_label, content_rect.width(), h_label)
-        
+
         min_val = "0"
-        max_val = (
-            f"{self.heatmap_norm_value:.3g}"
-            if self.heatmap_norm_value and self.heatmap_norm_value > 0
-            else "1.0"
-        )
-        
+
         painter.setFont(label_font)
-        painter.drawText(r_label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, min_val)
-        painter.drawText(r_label, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, max_val)
+        painter.drawText(
+            r_label, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, min_val
+        )
+        painter.drawText(
+            r_label,
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            max_val_str,
+        )
 
         painter.restore()
 
