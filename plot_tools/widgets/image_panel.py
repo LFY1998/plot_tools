@@ -302,7 +302,7 @@ class DraggableImagePanel(QWidget):
         # gap_w: Space between left and right bottom cells
         # gap_h: Space between main image and bottom cells
         gap_w = 10 * scale_factor
-        gap_h = 10 * scale_factor
+        gap_h = 5 * scale_factor
 
         # Bottom Cell Dimensions (Split mode)
         # Width: (Total Width - Gap) / 2
@@ -450,7 +450,7 @@ class DraggableImagePanel(QWidget):
                     border_col = Qt.GlobalColor.gray
 
                 # Shrink image inside the border "大一圈" -> Padding
-                pad = 3 * scale_factor
+                pad = 5 * scale_factor
                 image_rect = border_rect.adjusted(pad, pad, -pad, -pad)
 
             # Draw Border & Background
